@@ -12,7 +12,7 @@ import type { RunOptions } from './commands/run.js';
 import { packageVersion } from './utils/package.js';
 import { createRateLimiter } from './utils/rate-limiter.js';
 
-type ServerOptions = RunOptions;
+type ServerOptions = RunOptions & { transport?: StdioServerTransport | import('@modelcontextprotocol/sdk/server/streamableHttp.js').StreamableHTTPServerTransport; };
 
 /**
  * Initializes and starts the Auth0 MCP server to provide AI assistants
@@ -63,7 +63,7 @@ export async function startServer(options?: ServerOptions) {
     log(`Successfully loaded configuration for tenant: ${maskTenantName(config.tenantName)}`);
 
     // Get available tools based on options if provided
-    const availableTools = getAvailableTools(TOOLS, options?.tools, options?.readOnly);
+    const availableTools = getAvailableTools(TOOLS, options?.tools, options?.readOnly).filter(tool => !options?.transport || !tool._meta?.localOnly);
 
     const rateLimiter = createRateLimiter(5, 60_000);
     const RATE_LIMITED_TOOLS = new Set(['auth0_save_credentials_to_file']);
@@ -178,7 +178,7 @@ export async function startServer(options?: ServerOptions) {
 
     // Connect to transport
     log('Creating stdio transport...');
-    const transport = new StdioServerTransport();
+    const transport = options?.transport ?? new StdioServerTransport();
 
     // Connection with timeout
     log('Connecting server to transport...');
@@ -191,7 +191,7 @@ export async function startServer(options?: ServerOptions) {
       // Log server start information
       const enabledToolsCount = availableTools.length;
       const totalToolsCount = TOOLS.length;
-      const logMsg = `Auth0 MCP Server version ${packageVersion} running on stdio with ${enabledToolsCount}/${totalToolsCount} tools available`;
+      const logMsg = `Auth0 MCP Server version ${packageVersion} running on ${options?.transport ? 'provided transport' : 'stdio'} with ${enabledToolsCount}/${totalToolsCount} tools available`;
       logInfo(logMsg);
       log(logMsg);
 
