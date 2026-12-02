@@ -1,12 +1,26 @@
 {
-  "rewrites": [
+  "builds": [
     {
-      "source": "/.well-known/oauth-protected-resource/api/mcp",
-      "destination": "/api/oauth-metadata"
+      "src": "api/*.js",
+      "use": "@vercel/node"
+    }
+  ],
+  "routes": [
+    {
+      "src": "/\\.well-known/oauth-protected-resource(?:/api/mcp)?",
+      "dest": "/api/oauth-metadata.js"
     },
     {
-      "source": "/.well-known/oauth-protected-resource",
-      "destination": "/api/oauth-metadata"
+      "src": "/api/mcp/\\.well-known/oauth-protected-resource",
+      "dest": "/api/oauth-metadata.js"
+    },
+    {
+      "src": "/api/mcp",
+      "dest": "/api/mcp.js"
+    },
+    {
+      "src": "/api/oauth-metadata",
+      "dest": "/api/oauth-metadata.js"
     }
   ]
 }
