@@ -17,24 +17,36 @@ async function json(url, options) {
   if (!r.ok) throw new Error('Upstream HTTP ' + r.status);
   return r.json();
 }
+function diagnostic(event, fields = {}) {
+  console.info(JSON.stringify({component:'auth0-admin-mcp',event,...fields}));
+}
 async function authenticate(header, s) {
-  if (typeof header !== 'string' || !header.startsWith('Bearer ') || header.length > 16000) return false;
+  const reject = reason => { diagnostic('auth_rejected',{reason}); return false; };
+  if (typeof header !== 'string') return reject('missing_authorization');
+  if (!header.startsWith('Bearer ') || header.length > 16000) return reject('invalid_bearer_header');
   try {
     const parts = header.slice(7).split('.');
-    if (parts.length !== 3) return false;
+    if (parts.length !== 3) return reject('not_jwt');
     const [h,p,sig] = parts;
     const head = JSON.parse(Buffer.from(h,'base64url'));
     const claims = JSON.parse(Buffer.from(p,'base64url'));
     const now = Math.floor(Date.now()/1000);
-    if (head.alg !== 'RS256' || typeof head.kid !== 'string' ||
-        claims.iss !== s.issuer || ![claims.aud].flat().includes(s.audience) ||
-        claims.sub !== s.owner || !Number.isFinite(claims.exp) || claims.exp <= now ||
-        (claims.nbf !== undefined && (!Number.isFinite(claims.nbf) || claims.nbf > now)) ||
-        typeof claims.scope !== 'string' || !claims.scope.split(' ').includes('admin:diagnose')) return false;
-    const jwks = await json(s.issuer + '.well-known/jwks.json');
+    if (head.alg !== 'RS256' || typeof head.kid !== 'string') return reject('invalid_signing_header');
+    if (claims.iss !== s.issuer) return reject('issuer_mismatch');
+    if (![claims.aud].flat().includes(s.audience)) return reject('audience_mismatch');
+    if (claims.sub !== s.owner) return reject('owner_subject_mismatch');
+    if (!Number.isFinite(claims.exp) || claims.exp <= now) return reject('expired_or_invalid_exp');
+    if (claims.nbf !== undefined && (!Number.isFinite(claims.nbf) || claims.nbf > now)) return reject('not_yet_valid');
+    if (typeof claims.scope !== 'string' || !claims.scope.split(' ').includes('admin:diagnose')) return reject('missing_required_scope');
+    let jwks;
+    try { jwks = await json(s.issuer + '.well-known/jwks.json'); }
+    catch { return reject('jwks_fetch_failed'); }
     const key = jwks.keys.find(k => k.kid === head.kid && k.kty === 'RSA' && (!k.use || k.use === 'sig'));
-    return !!key && verify('RSA-SHA256',Buffer.from(h+'.'+p),createPublicKey({key,format:'jwk'}),Buffer.from(sig,'base64url'));
-  } catch { return false; }
+    if (!key) return reject('signing_key_not_found');
+    if (!verify('RSA-SHA256',Buffer.from(h+'.'+p),createPublicKey({key,format:'jwk'}),Buffer.from(sig,'base64url'))) return reject('invalid_signature');
+    diagnostic('auth_accepted');
+    return true;
+  } catch { return reject('token_validation_exception'); }
 }
 async function managementToken(s) {
   const data = await json(s.issuer+'oauth/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
@@ -52,15 +64,19 @@ const safeApp = a => ({client_id:a.client_id,name:a.name,app_type:a.app_type,cal
 export default async function handler(req,res) {
   res.setHeader('Cache-Control','no-store');
   const s = settings();
-  if (!s) return res.status(503).json({error:'Connector configuration incomplete'});
-  if (req.headers.origin && req.headers.origin !== 'https://chatgpt.com' && req.headers.origin !== origin) return res.status(403).end();
+  const method = ['GET','POST','DELETE','OPTIONS'].includes(req.method) ? req.method : 'OTHER';
+  diagnostic('request_received',{method,hasAuthorization:typeof req.headers.authorization === 'string'});
+  if (!s) { diagnostic('configuration_incomplete'); return res.status(503).json({error:'Connector configuration incomplete'}); }
+  if (req.headers.origin && req.headers.origin !== 'https://chatgpt.com' && req.headers.origin !== origin) { diagnostic('origin_rejected'); return res.status(403).end(); }
   if (!await authenticate(req.headers.authorization,s)) {
     res.setHeader('WWW-Authenticate','Bearer resource_metadata="'+origin+'/.well-known/oauth-protected-resource/api/mcp"');
     return res.status(401).json({error:'Unauthorized'});
   }
-  if (req.method !== 'POST') {res.setHeader('Allow','POST');return res.status(405).end();}
+  if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
+  const rpcMethod = req.body?.method;
+  diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
   const server = new Server({name:'Auth0 Admin',version:'0.1.0'},{capabilities:{tools:{}}});
-  server.setRequestHandler(ListToolsRequestSchema,async()=>({tools}));
+  server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     try {
       const {name,arguments:args={}} = request.params;
@@ -84,6 +100,7 @@ export default async function handler(req,res) {
     } catch(e) {return {isError:true,content:[{type:'text',text:'Auth0 request failed: '+e.message}]};}
   });
   const transport = new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
-  try {await server.connect(transport);await transport.handleRequest(req,res,req.body);}
+  try {await server.connect(transport);await transport.handleRequest(req,res,req.body);diagnostic('mcp_response',{status:res.statusCode});}
+  catch(e) {diagnostic('mcp_transport_error');throw e;}
   finally {await server.close();}
 }
