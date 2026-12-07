@@ -292,12 +292,12 @@ export async function persistAudit(record,config,send=fetch,store=putBlob){
    await store('audit/v1/'+clean.requestId+'/'+clean.phase+'.json',JSON.stringify(clean),{access:'private',token:config.BLOB_READ_WRITE_TOKEN,contentType:'application/json',addRandomSuffix:false,allowOverwrite:false});
    return;
  }
- record=clean;
+
  const endpoint=config.MCP_AUDIT_ENDPOINT;
  if(!endpoint||!config.MCP_AUDIT_TOKEN) throw new Error('Protected audit sink configuration required');
  const url=new URL(endpoint);
  if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash) throw new Error('Invalid audit endpoint');
- const response=await send(url.toString(),{method:'POST',headers:{Authorization:'Bearer '+config.MCP_AUDIT_TOKEN,'Content-Type':'application/json','Idempotency-Key':record.requestId+':'+record.phase},body:JSON.stringify(record),redirect:'error',signal:AbortSignal.timeout(5000)});
+ const response=await send(url.toString(),{method:'POST',headers:{Authorization:'Bearer '+config.MCP_AUDIT_TOKEN,'Content-Type':'application/json','Idempotency-Key':clean.requestId+':'+clean.phase},body:JSON.stringify(clean),redirect:'error',signal:AbortSignal.timeout(5000)});
  if(!response.ok) throw new Error('Protected audit sink unavailable');
 }
 
