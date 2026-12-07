@@ -213,6 +213,20 @@ export async function checkGrant(plan,args,config,get){
  if(plan.op==='update'&&Object.keys(plan.body??{}).some(k=>k!=='scope')) throw new Error('Invalid grant update fields');
 }
 
+
+const recoveryTool={name:'auth0_send_password_reset_email',description:'Send Auth0-managed password recovery email to an existing database user; never returns a recovery link.',inputSchema:objectOf({user_id:stringField,client_id:stringField,confirm:{type:'boolean',enum:[true]}},['user_id','client_id','confirm']),annotations:{readOnlyHint:false,destructiveHint:true}};
+export async function recoveryPlan(args,config,get){
+ validateInput(args,recoveryTool.inputSchema);
+ if(!/^auth0\|[A-Za-z0-9_-]{1,128}$/.test(args.user_id)||!/^[A-Za-z0-9_-]{1,128}$/.test(args.client_id)) throw new Error('Invalid resource ID');
+ protectWrite({method:'PATCH',resource:'applications',op:'update'},{id:args.client_id},config);
+ if(!config.MCP_OWNER_SUB||args.user_id===config.MCP_OWNER_SUB) throw new Error('Protected owner');
+ const user=await get('users/'+encodeURIComponent(args.user_id));
+ if(user.user_id!==args.user_id||typeof user.email!=='string'||user.email_verified!==true||user.blocked===true) throw new Error('Invalid recovery target');
+ const identity=user.identities?.find(i=>i.provider==='auth0'&&'auth0|'+i.user_id===args.user_id);
+ if(!identity||typeof identity.connection!=='string') throw new Error('Invalid database identity');
+ return {client_id:args.client_id,email:user.email,connection:identity.connection};
+}
+
 const operations = ['list','get','create','update','delete'];
 const managementTools = Object.entries(catalog).flatMap(([resource]) =>
   operations.filter(op=>resource==='tenant'?['get','update'].includes(op):true).map(op=>{
@@ -264,6 +278,7 @@ const tools = [
  ...lifecycleTools,
  ...rbacTools,
  ...flowTools,
+ recoveryTool,
  {name:'auth0_list_google_connections',description:'Inspect Google social connections without returning credentials.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
  {name:'auth0_enable_application_google',description:'Enable an existing Google connection for a specified application in this tenant.',inputSchema:{type:'object',properties:{client_id:{type:'string'},connection_id:{type:'string'},confirm:{type:'boolean',enum:[true]}},required:['client_id','connection_id','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true}},
  {name:'auth0_list_login_actions',description:'Inspect post-login Action bindings without returning code or secrets.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
@@ -286,7 +301,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.3.5'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.3.6'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     try {
@@ -300,7 +315,14 @@ export default async function handler(req,res) {
       const token = await managementToken(s);
       const get = path => json(s.issuer+'api/v2/'+path,{headers:{Authorization:'Bearer '+token}});
       let data;
-      if(name.startsWith('auth0_manage_')||lifecycleTools.some(t=>t.name===name)||rbacTools.some(t=>t.name===name)||flowTools.some(t=>t.name===name)){
+      if(name===recoveryTool.name){
+        const body=await recoveryPlan(args,env,get);
+        diagnostic('management_requested',{operation:name});
+        const response=await fetch(s.issuer+'dbconnections/change_password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(10000)});
+        if(!response.ok) throw new Error('Management API HTTP '+response.status);
+        data={accepted:true};
+        diagnostic('management_succeeded',{operation:name});
+      } else if(name.startsWith('auth0_manage_')||lifecycleTools.some(t=>t.name===name)||rbacTools.some(t=>t.name===name)||flowTools.some(t=>t.name===name)){
         const plan=name.startsWith('auth0_manage_')?managementPlan(name,args):rbacTools.some(t=>t.name===name)?rbacPlan(name,args,env):flowTools.some(t=>t.name===name)?flowPlan(name,args,env):lifecyclePlan(name,args);
         protectWrite(plan,args,env);
         await checkOwnerRole(plan,args,env,get);
