@@ -121,6 +121,7 @@ export function lifecyclePlan(name,args){
 export function protectWrite(plan,args,config){
   if(plan.method==='GET') return;
   if(plan.resource==='tenant') throw new Error('Tenant writes disabled pending lockout protection review');
+  if(plan.resource==='roles'&&plan.op!=='create') throw new Error('Protected role changes require membership preflight');
   if(plan.resource==='users'&&args.id===config.MCP_OWNER_SUB) throw new Error('Protected owner');
   if(plan.resource==='applications'||plan.resource==='grants'||plan.resource==='apis'||plan.resource==='connections'||plan.resource==='actions'){
     if(plan.op==='create'&&plan.resource!=='grants') return;
@@ -132,6 +133,36 @@ export function protectWrite(plan,args,config){
     if(plan.resource==='grants') throw new Error('Grant writes disabled pending target preflight');
     if(ids.has(args.id)||ids.has(args.client_id)) throw new Error('Protected resource');
   }
+}
+
+
+const rbacSpecs={
+ list_user_roles:['GET','users','roles'],assign_user_roles:['POST','users','roles'],remove_user_roles:['DELETE','users','roles'],
+ list_user_permissions:['GET','users','permissions'],assign_user_permissions:['POST','users','permissions'],remove_user_permissions:['DELETE','users','permissions'],
+ list_role_permissions:['GET','roles','permissions'],assign_role_permissions:['POST','roles','permissions'],remove_role_permissions:['DELETE','roles','permissions']
+};
+const rbacTools=Object.entries(rbacSpecs).map(([key,[method,,kind]])=>{
+ const props={id:stringField,...(method==='GET'?{page:{type:'integer',minimum:0,maximum:100}}:{confirm:{type:'boolean',enum:[true]},[kind]:arrayOf(kind==='roles'?stringField:objectOf({resource_server_identifier:stringField,permission_name:stringField},['resource_server_identifier','permission_name']))})};
+ return {name:'auth0_'+key,description:key.replaceAll('_',' '),inputSchema:objectOf(props,Object.keys(props).filter(k=>k!=='page')),annotations:{readOnlyHint:method==='GET',destructiveHint:method!=='GET'}};
+});
+export function rbacPlan(name,args,config){
+ const key=name.slice(6);
+ if(!Object.hasOwn(rbacSpecs,key)) throw new Error('Unknown operation');
+ const [method,resource,kind]=rbacSpecs[key];
+ validateInput(args,rbacTools.find(t=>t.name===name).inputSchema);
+ if(!/^[A-Za-z0-9_@.|+-]{1,256}$/.test(args.id)||['.','..'].includes(args.id)) throw new Error('Invalid resource ID');
+ let path=resource+'/'+encodeURIComponent(args.id)+'/'+kind;
+ if(method==='GET') path+='?'+new URLSearchParams({page:String(args.page??0),per_page:'50'});
+ else {
+   if(!config.MCP_OWNER_SUB||!config.MCP_PROTECTED_RESOURCE_IDS) throw new Error('Protected resource inventory required');
+   const protectedIds=new Set(config.MCP_PROTECTED_RESOURCE_IDS.split(',').map(x=>x.trim()).filter(Boolean));
+   if(!protectedIds.size||args.id===config.MCP_OWNER_SUB||protectedIds.has(args.id)) throw new Error('Protected resource');
+   if(resource==='roles') throw new Error('Role permission writes disabled pending owner membership preflight');
+   if(!args[kind].length) throw new Error('Invalid empty assignment');
+   if(kind==='roles'&&args.roles.some(x=>!/^rol_[A-Za-z0-9]+$/.test(x)||protectedIds.has(x))) throw new Error('Invalid or protected role');
+   if(kind==='permissions'&&args.permissions.some(x=>x.resource_server_identifier===config.MCP_AUDIENCE||protectedIds.has(x.resource_server_identifier)||x.permission_name==='admin:diagnose')) throw new Error('Protected permission');
+ }
+ return {method,path,body:method==='GET'?undefined:{[kind]:args[kind]},output:kind==='roles'?['id','name','description']:['permission_name','description','resource_server_identifier','resource_server_name'],resource,op:key};
 }
 
 const operations = ['list','get','create','update','delete'];
@@ -174,7 +205,7 @@ export function managementPlan(name,args) {
 export function projectResult(value,fields){
   if(Array.isArray(value)) return value.map(v=>projectResult(v,fields));
   if(!value||typeof value!=='object') return {};
-  const collection=['actions','users','roles','clients','connections','resource_servers','client_grants','versions'].find(k=>Array.isArray(value[k]));
+  const collection=['actions','users','roles','clients','connections','resource_servers','client_grants','versions','permissions'].find(k=>Array.isArray(value[k]));
   if(collection) return {items:projectResult(value[collection],fields)};
   const clean=v=>Array.isArray(v)?v.map(clean):v&&typeof v==='object'?Object.fromEntries(Object.entries(v).filter(([k])=>! /secret|password|credential|private.key|access.token|refresh.token|id.token|authorization|api.key/i.test(k)).map(([k,x])=>[k,clean(x)])):v;
   return Object.fromEntries(fields.filter(k=>Object.hasOwn(value,k)).map(k=>[k,clean(value[k])]));
@@ -183,6 +214,7 @@ export function projectResult(value,fields){
 const tools = [
  ...managementTools,
  ...lifecycleTools,
+ ...rbacTools,
  {name:'auth0_list_google_connections',description:'Inspect Google social connections without returning credentials.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
  {name:'auth0_enable_application_google',description:'Enable an existing Google connection for a specified application in this tenant.',inputSchema:{type:'object',properties:{client_id:{type:'string'},connection_id:{type:'string'},confirm:{type:'boolean',enum:[true]}},required:['client_id','connection_id','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true}},
  {name:'auth0_list_login_actions',description:'Inspect post-login Action bindings without returning code or secrets.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
@@ -205,7 +237,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.3.1'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.3.2'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     try {
@@ -219,8 +251,8 @@ export default async function handler(req,res) {
       const token = await managementToken(s);
       const get = path => json(s.issuer+'api/v2/'+path,{headers:{Authorization:'Bearer '+token}});
       let data;
-      if(name.startsWith('auth0_manage_')||lifecycleTools.some(t=>t.name===name)){
-        const plan=name.startsWith('auth0_manage_')?managementPlan(name,args):lifecyclePlan(name,args);
+      if(name.startsWith('auth0_manage_')||lifecycleTools.some(t=>t.name===name)||rbacTools.some(t=>t.name===name)){
+        const plan=name.startsWith('auth0_manage_')?managementPlan(name,args):rbacTools.some(t=>t.name===name)?rbacPlan(name,args,env):lifecyclePlan(name,args);
         protectWrite(plan,args,env);
         diagnostic('management_requested',{operation:name});
         const response=await fetch(s.issuer+'api/v2/'+plan.path,{method:plan.method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(plan.body?{body:JSON.stringify(plan.body)}:{}),redirect:'error',signal:AbortSignal.timeout(10000)});
