@@ -1,4 +1,4 @@
-import { createPublicKey, verify } from 'node:crypto';
+import { createPublicKey, verify, randomBytes } from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -249,6 +249,35 @@ export async function checkTrigger(plan,args,config,get){
  }
 }
 
+
+const provisioningTool={name:'auth0_provision_database_user',description:'Create a database user with a server-generated password and Auth0 verification email; never returns the password.',inputSchema:objectOf({connection_id:stringField,email:stringField,name:stringField,confirm:{type:'boolean',enum:[true]}},['connection_id','email','confirm']),annotations:{readOnlyHint:false,destructiveHint:true}};
+export async function provisioningPlan(args,config,get,random=randomBytes){
+ validateInput(args,provisioningTool.inputSchema);
+ if(!/^con_[A-Za-z0-9]+$/.test(args.connection_id)||! /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(args.email)||args.email.length>254) throw new Error('Invalid provisioning target');
+ protectWrite({method:'PATCH',resource:'connections',op:'update'},{id:args.connection_id},config);
+ const connection=await get('connections/'+args.connection_id);
+ if(connection.id!==args.connection_id||connection.strategy!=='auth0'||typeof connection.name!=='string'||connection.options?.customScripts||connection.options?.enabledDatabaseCustomization) throw new Error('Invalid database connection');
+ return {method:'POST',path:'users',body:{connection:connection.name,email:args.email,...(args.name?{name:args.name}:{}),password:'Aa9!'+random(32).toString('base64url'),email_verified:false,verify_email:true},output:['user_id','email','name','email_verified'],resource:'users',op:'create'};
+}
+const connectionOptions={
+ auth0:{requires_username:boolField,disable_signup:boolField,passwordPolicy:{type:'string',enum:['none','low','fair','good','excellent']},brute_force_protection:boolField},
+ 'google-oauth2':{scope:arrayOf(stringField)},
+ 'waad':{tenant_domain:stringField,domain_aliases:arrayOf(stringField)},
+ 'oidc':{scope:arrayOf(stringField)}
+};
+const connectionTool={name:'auth0_configure_connection_options',description:'Patch allowlisted non-secret options for an existing database, Google, Azure AD or OIDC connection; preserves other options.',inputSchema:objectOf({id:stringField,strategy:{type:'string',enum:Object.keys(connectionOptions)},options:{type:'object',properties:{requires_username:boolField,disable_signup:boolField,passwordPolicy:connectionOptions.auth0.passwordPolicy,brute_force_protection:boolField,scope:arrayOf(stringField),tenant_domain:stringField,domain_aliases:arrayOf(stringField)},additionalProperties:false},confirm:{type:'boolean',enum:[true]}},['id','strategy','options','confirm']),annotations:{readOnlyHint:false,destructiveHint:true}};
+export async function connectionOptionsPlan(args,config,get){
+ if(!args||typeof args!=='object'||Object.keys(args).some(k=>!['id','strategy','options','confirm'].includes(k))||args.confirm!==true||typeof args.id!=='string'||!/^con_[A-Za-z0-9]+$/.test(args.id)||!Object.hasOwn(connectionOptions,args.strategy)) throw new Error('Invalid connection configuration');
+ validateInput(args.options,objectOf(connectionOptions[args.strategy]));
+ if(!Object.keys(args.options).length) throw new Error('Invalid empty options');
+ protectWrite({method:'PATCH',resource:'connections',op:'update'},args,config);
+ const current=await get('connections/'+args.id);
+ if(current.id!==args.id||current.strategy!==args.strategy||!current.options||typeof current.options!=='object'||Array.isArray(current.options)) throw new Error('Invalid connection inventory');
+ // Auth0 may replace the entire options object. Do not risk dropping masked credentials.
+ if(args.strategy!=='auth0'||current.options.customScripts||current.options.enabledDatabaseCustomization||Object.keys(current.options).some(k=>/secret|password|credential|private.key|token|certificate/i.test(k)&&!['passwordPolicy','password_history','password_no_personal_info','password_dictionary'].includes(k))) throw new Error('Protected connection options require credential-safe merge support');
+ return {method:'PATCH',path:'connections/'+args.id,body:{options:{...current.options,...args.options}},output:['id','name','strategy'],resource:'connections',op:'update'};
+}
+
 const operations = ['list','get','create','update','delete'];
 const managementTools = Object.entries(catalog).flatMap(([resource]) =>
   operations.filter(op=>resource==='tenant'?['get','update'].includes(op):true).map(op=>{
@@ -301,6 +330,8 @@ const tools = [
  ...rbacTools,
  ...flowTools,
  recoveryTool,
+ provisioningTool,
+ connectionTool,
  {name:'auth0_list_google_connections',description:'Inspect Google social connections without returning credentials.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
  {name:'auth0_enable_application_google',description:'Enable an existing Google connection for a specified application in this tenant.',inputSchema:{type:'object',properties:{client_id:{type:'string'},connection_id:{type:'string'},confirm:{type:'boolean',enum:[true]}},required:['client_id','connection_id','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true}},
  {name:'auth0_list_login_actions',description:'Inspect post-login Action bindings without returning code or secrets.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
@@ -323,7 +354,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.3.8'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.3.9'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     try {
@@ -337,7 +368,15 @@ export default async function handler(req,res) {
       const token = await managementToken(s);
       const get = path => json(s.issuer+'api/v2/'+path,{headers:{Authorization:'Bearer '+token}});
       let data;
-      if(name===recoveryTool.name){
+      if(name===provisioningTool.name||name===connectionTool.name){
+        const plan=name===provisioningTool.name?await provisioningPlan(args,env,get):await connectionOptionsPlan(args,env,get);
+        diagnostic('management_requested',{operation:name});
+        const response=await fetch(s.issuer+'api/v2/'+plan.path,{method:plan.method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(plan.body),redirect:'error',signal:AbortSignal.timeout(10000)});
+        if(!response.ok) throw new Error('Management API HTTP '+response.status);
+        const raw=await response.text();
+        data=raw?projectResult(JSON.parse(raw),plan.output):{success:true};
+        diagnostic('management_succeeded',{operation:name});
+      } else if(name===recoveryTool.name){
         const body=await recoveryPlan(args,env,get);
         diagnostic('management_requested',{operation:name});
         const response=await fetch(s.issuer+'dbconnections/change_password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(10000)});
