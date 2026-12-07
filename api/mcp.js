@@ -129,9 +129,9 @@ export function protectWrite(plan,args,config){
     if(!raw||!config.AUTH0_M2M_CLIENT_ID) throw new Error('Protected resource inventory required');
     const ids=new Set(raw.split(',').map(x=>x.trim()).filter(Boolean));
     if(!ids.size) throw new Error('Protected resource inventory required');
-    ids.add(config.AUTH0_M2M_CLIENT_ID);ids.add(config.MCP_AUDIENCE);
+    ids.add(config.AUTH0_M2M_CLIENT_ID);if(config.MCP_AUDIENCE) ids.add(config.MCP_AUDIENCE);
     if(plan.resource==='grants') return;
-    if(ids.has(args.id)||ids.has(args.client_id)) throw new Error('Protected resource');
+    if((typeof args.id==='string'&&ids.has(args.id))||(typeof args.client_id==='string'&&ids.has(args.client_id))) throw new Error('Protected resource');
   }
 }
 
@@ -301,7 +301,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.3.6'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.3.7'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     try {
