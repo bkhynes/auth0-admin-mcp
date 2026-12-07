@@ -1,4 +1,4 @@
-import { createPublicKey, verify, randomBytes } from 'node:crypto';
+import { createPublicKey, verify, randomBytes, randomUUID } from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -278,6 +278,20 @@ export async function connectionOptionsPlan(args,config,get){
  return {method:'PATCH',path:'connections/'+args.id,body:{options:{...current.options,...args.options}},output:['id','name','strategy'],resource:'connections',op:'update'};
 }
 
+
+export function auditRecord(operation,phase,requestId){
+ if(!/^auth0_[a-z_]+$/.test(operation)||!['requested','succeeded','failed'].includes(phase)||! /^[a-f0-9-]{36}$/.test(requestId)) throw new Error('Invalid audit metadata');
+ return {schema:1,component:'auth0-admin-mcp',operation,phase,requestId,timestamp:new Date().toISOString()};
+}
+export async function persistAudit(record,config,send=fetch){
+ const endpoint=config.MCP_AUDIT_ENDPOINT;
+ if(!endpoint||!config.MCP_AUDIT_TOKEN) throw new Error('Protected audit sink configuration required');
+ const url=new URL(endpoint);
+ if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash) throw new Error('Invalid audit endpoint');
+ const response=await send(url.toString(),{method:'POST',headers:{Authorization:'Bearer '+config.MCP_AUDIT_TOKEN,'Content-Type':'application/json','Idempotency-Key':record.requestId+':'+record.phase},body:JSON.stringify(record),redirect:'error',signal:AbortSignal.timeout(5000)});
+ if(!response.ok) throw new Error('Protected audit sink unavailable');
+}
+
 const operations = ['list','get','create','update','delete'];
 const managementTools = Object.entries(catalog).flatMap(([resource]) =>
   operations.filter(op=>resource==='tenant'?['get','update'].includes(op):true).map(op=>{
@@ -354,9 +368,11 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.3.9'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.4.0'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
+    const requestId=randomUUID();
+    let auditOperation;
     try {
       const {name,arguments:args={}} = request.params;
       if (!tools.some(t=>t.name===name)) throw new Error('Restricted tool');
@@ -365,6 +381,10 @@ export default async function handler(req,res) {
       validateInput(args,definition.inputSchema);
       const id = args.client_id;
       if (['auth0_get_application','auth0_list_logs','auth0_enable_application_google'].includes(name) && (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id))) throw new Error('Invalid client ID');
+      if(definition.annotations?.readOnlyHint===false){
+        auditOperation=name;
+        await persistAudit(auditRecord(name,'requested',requestId),env);
+      }
       const token = await managementToken(s);
       const get = path => json(s.issuer+'api/v2/'+path,{headers:{Authorization:'Bearer '+token}});
       let data;
@@ -424,8 +444,11 @@ export default async function handler(req,res) {
         const q = new URLSearchParams({q:'client_id:"'+id+'"',sort:'date:-1',per_page:'30'});
         data=(await get('logs?'+q)).map(l=>({date:l.date,type:l.type,description:l.description,client_id:l.client_id,log_id:l.log_id}));
       }
+      if(auditOperation){
+        try{await persistAudit(auditRecord(auditOperation,'succeeded',requestId),env);}catch{diagnostic('audit_completion_unavailable',{requestId});return {content:[{type:'text',text:JSON.stringify({result:data,warning:'Operation completed; audit completion unavailable. Do not blindly retry.'})}]};}
+      }
       return {content:[{type:'text',text:JSON.stringify(data)}]};
-    } catch(e) {diagnostic('management_failed');return {isError:true,content:[{type:'text',text:'Auth0 request failed: '+(/^(Invalid|Protected|Explicit|Grant writes|Tenant writes|Password changes|Management API HTTP|Upstream HTTP|Only Google|Target application)/.test(e.message)?e.message:'Operation rejected')}]};}
+    } catch(e) {if(auditOperation){try{await persistAudit(auditRecord(auditOperation,'failed',requestId),env);}catch{diagnostic('audit_failure_unavailable',{requestId});}}diagnostic('management_failed',{requestId});return {isError:true,content:[{type:'text',text:'Auth0 request failed: '+(/^(Invalid|Protected|Explicit|Grant writes|Tenant writes|Password changes|Management API HTTP|Upstream HTTP|Only Google|Target application)/.test(e.message)?e.message:'Operation rejected')}]};}
   });
   const transport = new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
   try {await server.connect(transport);await transport.handleRequest(req,res,req.body);diagnostic('mcp_response',{status:res.statusCode});}
