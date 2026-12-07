@@ -183,6 +183,30 @@ export async function checkOwnerRole(plan,args,config,get){
 
 
 const triggerId={type:'string',minLength:1,maxLength:100};
+// This dedicated operation never accepts arbitrary login Action code or replacement bindings.
+const renderPilotActionId='de16c455-513e-469c-bc9a-c98323b1ab27';
+const renderPilotClientId='NYss4lMV2p9Y6c9Z6baB9sexBNu71ho9';
+const renderPilotActionName='RenderPilot verified Google owner';
+const renderPilotExpectedCode='exports.onExecutePostLogin = async (event, api) => {\n if(event.client.client_id !== "NYss4lMV2p9Y6c9Z6baB9sexBNu71ho9") return;\n if(event.user.user_id !== "google-oauth2|108969868077374261171" || event.connection.strategy !== "google-oauth2" || event.user.email !== "bkhynes@gmail.com" || event.user.email_verified !== true) {\n api.access.deny("RenderPilot requires its verified Google owner."); return;\n }\n api.accessToken.setCustomClaim("https://renderpilot.app/email",event.user.email);\n api.accessToken.setCustomClaim("https://renderpilot.app/email_verified",true);\n};';
+export async function renderPilotBindingPlan(config,get){
+ const protectedIds=new Set((config.MCP_PROTECTED_RESOURCE_IDS??'').split(',').map(x=>x.trim()).filter(Boolean));
+ if(!config.MCP_OWNER_SUB||!config.AUTH0_M2M_CLIENT_ID||!config.MCP_AUDIENCE||!protectedIds.has(config.AUTH0_M2M_CLIENT_ID)||!protectedIds.has(config.MCP_AUDIENCE)||protectedIds.has(renderPilotClientId)||protectedIds.has(renderPilotActionId))throw new Error('Protected resource inventory incomplete or incompatible');
+ const app=await get('clients/'+renderPilotClientId+'?fields=client_id,name&include_fields=true');
+ if(app.client_id!==renderPilotClientId||app.name!=='RenderPilot ChatGPT')throw new Error('Invalid RenderPilot application');
+ const action=await get('actions/actions/'+renderPilotActionId);
+ if(action.id!==renderPilotActionId||action.name!==renderPilotActionName||!action.deployed||action.code!==renderPilotExpectedCode||!Array.isArray(action.supported_triggers)||action.supported_triggers.length!==1||action.supported_triggers[0].id!=='post-login')throw new Error('Invalid approved RenderPilot Action');
+ const deployed=await get('actions/actions/'+renderPilotActionId+'/versions/'+encodeURIComponent(action.deployed.id));
+ if(deployed.code!==renderPilotExpectedCode)throw new Error('Invalid deployed RenderPilot Action code');
+ const path='actions/triggers/post-login/bindings';
+ const current=await get(path);
+ // Auth0 binding PATCH replaces the entire list; refuse any nonempty list except our exact already-installed Action.
+ // This intentionally avoids overwriting concurrent or unrelated login configuration.
+ if(!Array.isArray(current?.bindings)||current.total!==undefined&&current.total!==current.bindings.length)throw new Error('Protected login inventory unavailable');
+ if(current.bindings.length===1&&current.bindings[0]?.action?.id===renderPilotActionId)return null;
+ if(current.bindings.length!==0)throw new Error('Protected login bindings exist; manual append required');
+ return {method:'PATCH',path,body:{bindings:[{ref:{type:'action_id',value:renderPilotActionId},display_name:renderPilotActionName}]},output:['id','display_name','action']};
+}
+const renderPilotBindingTool={name:'auth0_bind_renderpilot_owner_action',description:'Activate only the reviewed RenderPilot owner Action on an empty post-login flow. Refuses existing unrelated bindings. Requires explicit confirmation.',inputSchema:objectOf({confirm:{type:'boolean',enum:[true]}},['confirm']),annotations:{readOnlyHint:false,destructiveHint:true}};
 const flowTools=[
  {name:'auth0_update_trigger_bindings',description:'Replace ordered bindings on an explicitly allowed non-protected trigger. Requires confirmation.',inputSchema:objectOf({trigger_id:triggerId,bindings:arrayOf(objectOf({action_id:stringField,display_name:stringField},['action_id','display_name'])),confirm:{type:'boolean',enum:[true]}},['trigger_id','bindings','confirm']),annotations:{readOnlyHint:false,destructiveHint:true}},
  {name:'auth0_list_triggers',description:'List supported Action triggers',inputSchema:objectOf({}),annotations:{readOnlyHint:true}},
@@ -360,6 +384,7 @@ const tools = [
  ...lifecycleTools,
  ...rbacTools,
  ...flowTools,
+ renderPilotBindingTool,
  recoveryTool,
  provisioningTool,
  connectionTool,
@@ -387,7 +412,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.4.2'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.4.3'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     const requestId=randomUUID();
@@ -412,7 +437,17 @@ export default async function handler(req,res) {
       const token = await managementToken(s);
       const get = path => json(s.issuer+'api/v2/'+path,{headers:{Authorization:'Bearer '+token}});
       let data;
-      if(name===provisioningTool.name||name===connectionTool.name){
+      if(name===renderPilotBindingTool.name){
+        const plan=await renderPilotBindingPlan(env,get);
+        if(!plan)data={alreadyBound:true};
+        else{
+          const response=await fetch(s.issuer+'api/v2/'+plan.path,{method:plan.method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(plan.body),redirect:'error',signal:AbortSignal.timeout(10000)});
+          if(!response.ok)throw new Error('Management API HTTP '+response.status);
+          const verified=await get(plan.path);
+          if(!Array.isArray(verified.bindings)||verified.bindings.length!==1||verified.bindings[0]?.action?.id!==renderPilotActionId)throw new Error('Protected login binding verification failed');
+          data={bound:true};
+        }
+      } else if(name===provisioningTool.name||name===connectionTool.name){
         const plan=name===provisioningTool.name?await provisioningPlan(args,env,get):await connectionOptionsPlan(args,env,get);
         diagnostic('management_requested',{operation:name});
         const response=await fetch(s.issuer+'api/v2/'+plan.path,{method:plan.method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(plan.body),redirect:'error',signal:AbortSignal.timeout(10000)});
