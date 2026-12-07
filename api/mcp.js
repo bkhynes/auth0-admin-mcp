@@ -55,7 +55,65 @@ async function managementToken(s) {
   if (typeof data.access_token !== 'string') throw new Error('Management token unavailable');
   return data.access_token;
 }
+
+// Explicit resource catalog; no arbitrary URLs, methods or API paths.
+export const catalog = {
+  applications: ['clients', ['name','description','app_type','callbacks','allowed_logout_urls','web_origins','grant_types','oidc_conformant','token_endpoint_auth_method'], ['client_id','name','description','app_type','callbacks','allowed_logout_urls','web_origins','grant_types','oidc_conformant','token_endpoint_auth_method']],
+  connections: ['connections', ['name','strategy','display_name','is_domain_connection','realms'], ['id','name','strategy','display_name','is_domain_connection','realms']],
+  actions: ['actions/actions', ['name','code','runtime','supported_triggers','dependencies'], ['id','name','runtime','supported_triggers','status','deployed','created_at','updated_at']],
+  users: ['users', ['email','username','name','given_name','family_name','nickname','blocked','email_verified','connection','password'], ['user_id','email','username','name','blocked','email_verified','created_at','updated_at']],
+  roles: ['roles', ['name','description'], ['id','name','description']],
+  apis: ['resource-servers', ['name','identifier','scopes','token_lifetime','signing_alg','allow_offline_access'], ['id','name','identifier','scopes','token_lifetime','signing_alg','allow_offline_access']],
+  grants: ['client-grants', ['client_id','audience','scope'], ['id','client_id','audience','scope']],
+  tenant: ['tenants/settings', ['friendly_name','support_email','support_url','default_directory','default_audience','session_lifetime','idle_session_lifetime'], ['friendly_name','support_email','support_url','default_directory','default_audience','session_lifetime','idle_session_lifetime']]
+};
+const operations = ['list','get','create','update','delete'];
+const managementTools = Object.entries(catalog).flatMap(([resource]) =>
+  operations.filter(op=>resource==='tenant'?['get','update'].includes(op):true).map(op=>{
+    const write=!['list','get'].includes(op);
+    const properties={};
+    if(resource!=='tenant'&&['get','update','delete'].includes(op)) properties.id={type:'string'};
+    if(op==='list') properties.page={type:'integer',minimum:0,maximum:100};
+    if(['create','update'].includes(op)) properties.fields={type:'object',properties:Object.fromEntries(catalog[resource][1].map(k=>[k,{}])),additionalProperties:false};
+    if(write) properties.confirm={type:'boolean',enum:[true]};
+    return {name:'auth0_manage_'+op+'_'+resource,description:op+' '+resource+' in the authenticated tenant. Writes require confirmation.',inputSchema:{type:'object',properties,required:Object.keys(properties).filter(k=>k!=='page'),additionalProperties:false},annotations:{readOnlyHint:!write,destructiveHint:write}};
+  }));
+export function managementPlan(name,args) {
+  const match=/^auth0_manage_(list|get|create|update|delete)_(applications|connections|actions|users|roles|apis|grants|tenant)$/.exec(name);
+  if(!match) throw new Error('Unknown operation');
+  const [,op,resource]=match;
+  const tool=managementTools.find(t=>t.name===name);
+  if(!tool || !args || typeof args!=='object'||Array.isArray(args)||Object.keys(args).some(k=>!Object.hasOwn(tool.inputSchema.properties,k))||tool.inputSchema.required.some(k=>!Object.hasOwn(args,k))) throw new Error('Invalid arguments');
+  const [base,allowed,output]=catalog[resource];
+  const method={list:'GET',get:'GET',create:'POST',update:'PATCH',delete:'DELETE'}[op];
+  if(method!=='GET'&&args.confirm!==true) throw new Error('Explicit confirmation required');
+  let path=base;
+  if(Object.hasOwn(args,'id')){
+    if(typeof args.id!=='string'||! /^[A-Za-z0-9_@.|+-]{1,256}$/.test(args.id)||['.','..'].includes(args.id)) throw new Error('Invalid resource ID');
+    path+='/'+encodeURIComponent(args.id);
+  }
+  if(op==='list'){
+    const page=args.page??0;
+    if(!Number.isSafeInteger(page)||page<0||page>100) throw new Error('Invalid page');
+    path+='?'+new URLSearchParams({page:String(page),per_page:'50'});
+  }
+  if(Object.hasOwn(args,'fields')){
+    if(!args.fields||typeof args.fields!=='object'||Array.isArray(args.fields)||!Object.keys(args.fields).length||Object.keys(args.fields).some(k=>!allowed.includes(k))||JSON.stringify(args.fields).length>100000) throw new Error('Invalid fields');
+    if(Object.hasOwn(args.fields,'password')) throw new Error('Password changes require a separate secure workflow');
+  }
+  return {method,path,body:args.fields,output,resource,op};
+}
+export function projectResult(value,fields){
+  if(Array.isArray(value)) return value.map(v=>projectResult(v,fields));
+  if(!value||typeof value!=='object') return {};
+  const collection=['actions','users','roles','clients','connections','resource_servers','client_grants'].find(k=>Array.isArray(value[k]));
+  if(collection) return {items:projectResult(value[collection],fields)};
+  const clean=v=>Array.isArray(v)?v.map(clean):v&&typeof v==='object'?Object.fromEntries(Object.entries(v).filter(([k])=>! /secret|password|token|credential|private.key/i.test(k)).map(([k,x])=>[k,clean(x)])):v;
+  return Object.fromEntries(fields.filter(k=>Object.hasOwn(value,k)).map(k=>[k,clean(value[k])]));
+}
+
 const tools = [
+ ...managementTools,
  {name:'auth0_list_google_connections',description:'Inspect Google social connections without returning credentials.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
  {name:'auth0_enable_application_google',description:'Enable an existing Google connection for a specified application in this tenant.',inputSchema:{type:'object',properties:{client_id:{type:'string'},connection_id:{type:'string'},confirm:{type:'boolean',enum:[true]}},required:['client_id','connection_id','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true}},
  {name:'auth0_list_login_actions',description:'Inspect post-login Action bindings without returning code or secrets.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
@@ -78,7 +136,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.2.1'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.3.0'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     try {
@@ -91,7 +149,14 @@ export default async function handler(req,res) {
       const token = await managementToken(s);
       const get = path => json(s.issuer+'api/v2/'+path,{headers:{Authorization:'Bearer '+token}});
       let data;
-      if (name==='auth0_list_google_connections') {
+      if(name.startsWith('auth0_manage_')){
+        const plan=managementPlan(name,args);
+        diagnostic('management_requested',{operation:name});
+        const response=await fetch(s.issuer+'api/v2/'+plan.path,{method:plan.method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(plan.body?{body:JSON.stringify(plan.body)}:{}),redirect:'error',signal:AbortSignal.timeout(10000)});
+        if(!response.ok) throw new Error('Management API HTTP '+response.status);
+        data=response.status===204?{success:true}:projectResult(await response.json(),plan.output);
+        diagnostic('management_succeeded',{operation:name});
+      } else if (name==='auth0_list_google_connections') {
         const connections = await get('connections?strategy=google-oauth2&fields=id,name,strategy&include_fields=true');
         data=connections.map(c=>({id:c.id,name:c.name,strategy:c.strategy}));
       } else if (name==='auth0_list_login_actions') {
