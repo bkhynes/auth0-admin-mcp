@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
+import {rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
 describe('remote MCP security',()=>{
 it('rejects nested unknown fields',()=>expect(()=>managementPlan('auth0_manage_create_actions',{confirm:true,fields:{supported_triggers:[{id:'post-login',version:'v3',extra:true}]}})).toThrow());
 it('rejects incorrect types',()=>expect(()=>managementPlan('auth0_manage_update_users',{id:'auth0|1',confirm:true,fields:{blocked:'true'}})).toThrow());
@@ -13,4 +13,14 @@ it('protects configured action',()=>expect(()=>protectWrite(lifecyclePlan('auth0
 it('protects owner',()=>expect(()=>protectWrite({method:'DELETE',resource:'users'},{id:'owner'},{MCP_OWNER_SUB:'owner'})).toThrow());
 it('redacts nested secrets',()=>expect(projectResult({details:{password:'bad',api_key:'bad',name:'ok'}},['details'])).toEqual({details:{name:'ok'}}));
 it('rejects nonfinite values',()=>expect(()=>validateInput(Infinity,{type:'number'})).toThrow());
+});
+
+describe('RBAC plans',()=>{
+ const config={MCP_OWNER_SUB:'auth0|owner',MCP_PROTECTED_RESOURCE_IDS:'rol_protected',MCP_AUDIENCE:'https://mcp.example'};
+ it('lists user roles with encoded subject',()=>expect(rbacPlan('auth0_list_user_roles',{id:'auth0|other'},config).path).toBe('users/auth0%7Cother/roles?page=0&per_page=50'));
+ it('assigns role with explicit confirmation',()=>expect(rbacPlan('auth0_assign_user_roles',{id:'auth0|other',roles:['rol_reader'],confirm:true},config).body).toEqual({roles:['rol_reader']}));
+ it('blocks owner changes',()=>expect(()=>rbacPlan('auth0_remove_user_roles',{id:'auth0|owner',roles:['rol_reader'],confirm:true},config)).toThrow());
+ it('blocks protected role assignment',()=>expect(()=>rbacPlan('auth0_assign_user_roles',{id:'auth0|other',roles:['rol_protected'],confirm:true},config)).toThrow());
+ it('blocks role permission writes until preflight',()=>expect(()=>rbacPlan('auth0_remove_role_permissions',{id:'rol_reader',permissions:[{resource_server_identifier:'api',permission_name:'read'}],confirm:true},config)).toThrow());
+ it('blocks connector permission changes',()=>expect(()=>rbacPlan('auth0_assign_user_permissions',{id:'auth0|other',permissions:[{resource_server_identifier:config.MCP_AUDIENCE,permission_name:'admin:diagnose'}],confirm:true},config)).toThrow());
 });
