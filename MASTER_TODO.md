@@ -21,3 +21,14 @@ Baseline: 745fd679821bf23213c6a0a6b283d39c1fcca605. Remote entry point: api/mcp.
 - [ ] Execute remote suite; no passing result established yet.
 - [ ] Verify v0.3.4 deployment and authenticated discovery.
 - [ ] Complete protected inventory, trigger write safeguards, secure password workflows, grant preflight, tenant settings, durable audit retention, and exact documented scope manifest.
+
+## v0.3.5–v0.3.9 milestones
+
+- [x] Client grant target preflight (b4e6241).
+- [x] Cloud regression workflow; dependency resolution workaround (6feef85). 28/28 passed at baseline.
+- [x] Authenticated live application listing returned seven applications; expanded discovery still unresolved.
+- [x] Auth0-managed password recovery and optional identifier guard correction (5656df8); 33-case workflow successful.
+- [x] Guarded non-login trigger binding updates and safe tenant profile changes (dd68c4d); remote and upstream workflows successful at 43a63cd (runs 47768683647 and 47768683609).
+- [x] Server-generated database user provisioning and restricted database option merging (4d3c0d0), six tests added (6c346f4).
+- [ ] Verify 46-case suite and v0.3.9 deployment.
+- [ ] Complete credential-safe social/enterprise updates, protected inventory configuration, durable auditing and scope manifest. Login-critical trigger writes remain disabled. Provisioning and recovery require live verification with explicit target approval. No credentials or live tenant mutations performed.
