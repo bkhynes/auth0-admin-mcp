@@ -13,3 +13,11 @@ Baseline: 745fd679821bf23213c6a0a6b283d39c1fcca605. Remote entry point: api/mcp.
 - [ ] Verify pagination and filters for every endpoint; expand redaction and safe output projections.
 - [ ] Verify exact scope manifest against official API documentation and actual grants.
 - [ ] Run remote and upstream regression suites, typecheck, lint, build; verify Vercel production and authenticated discovery. No live mutations without explicit confirmation.
+
+## Subsequent implementation
+
+- [x] RBAC route definitions (43afff7), owner role preflight (5effc9a), trigger discovery and general application connection enablement (65cadf0).
+- [x] 24 remote regression cases and isolated npm run test:remote command (28118ac).
+- [ ] Execute remote suite; no passing result established yet.
+- [ ] Verify v0.3.4 deployment and authenticated discovery.
+- [ ] Complete protected inventory, trigger write safeguards, secure password workflows, grant preflight, tenant settings, durable audit retention, and exact documented scope manifest.
