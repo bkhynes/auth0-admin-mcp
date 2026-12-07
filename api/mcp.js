@@ -180,6 +180,27 @@ export async function checkOwnerRole(plan,args,config,get){
  throw new Error('Protected role inventory incomplete');
 }
 
+
+const triggerId={type:'string',minLength:1,maxLength:100};
+const flowTools=[
+ {name:'auth0_list_triggers',description:'List supported Action triggers',inputSchema:objectOf({}),annotations:{readOnlyHint:true}},
+ {name:'auth0_list_trigger_bindings',description:'Inspect ordered Action bindings for a trigger',inputSchema:objectOf({trigger_id:triggerId},['trigger_id']),annotations:{readOnlyHint:true}},
+ {name:'auth0_set_connection_application',description:'Enable or disable a connection for an application; protected inventory required',inputSchema:objectOf({connection_id:stringField,client_id:stringField,enabled:boolField,confirm:{type:'boolean',enum:[true]}},['connection_id','client_id','enabled','confirm']),annotations:{readOnlyHint:false,destructiveHint:true}}
+];
+export function flowPlan(name,args,config){
+ const tool=flowTools.find(t=>t.name===name);
+ if(!tool) throw new Error('Unknown operation');
+ validateInput(args,tool.inputSchema);
+ if(name==='auth0_list_triggers') return {method:'GET',path:'actions/triggers',output:['id','version','status','display_name']};
+ if(name==='auth0_list_trigger_bindings'){
+   if(!/^[a-z][a-z0-9-]{0,99}$/.test(args.trigger_id)) throw new Error('Invalid trigger ID');
+   return {method:'GET',path:'actions/triggers/'+args.trigger_id+'/bindings',output:['id','display_name','action']};
+ }
+ if(!/^con_[A-Za-z0-9]+$/.test(args.connection_id)||!/^[A-Za-z0-9_-]{1,128}$/.test(args.client_id)) throw new Error('Invalid resource ID');
+ protectWrite({method:'PATCH',resource:'connections',op:'update'},{id:args.connection_id,client_id:args.client_id},config);
+ return {method:'PATCH',path:'connections/'+args.connection_id+'/clients',body:[{client_id:args.client_id,status:args.enabled}],output:['client_id','status']};
+}
+
 const operations = ['list','get','create','update','delete'];
 const managementTools = Object.entries(catalog).flatMap(([resource]) =>
   operations.filter(op=>resource==='tenant'?['get','update'].includes(op):true).map(op=>{
@@ -220,7 +241,7 @@ export function managementPlan(name,args) {
 export function projectResult(value,fields){
   if(Array.isArray(value)) return value.map(v=>projectResult(v,fields));
   if(!value||typeof value!=='object') return {};
-  const collection=['actions','users','roles','clients','connections','resource_servers','client_grants','versions','permissions'].find(k=>Array.isArray(value[k]));
+  const collection=['actions','users','roles','clients','connections','resource_servers','client_grants','versions','permissions','triggers','bindings'].find(k=>Array.isArray(value[k]));
   if(collection) return {items:projectResult(value[collection],fields)};
   const clean=v=>Array.isArray(v)?v.map(clean):v&&typeof v==='object'?Object.fromEntries(Object.entries(v).filter(([k])=>! /secret|password|credential|private.key|access.token|refresh.token|id.token|authorization|api.key/i.test(k)).map(([k,x])=>[k,clean(x)])):v;
   return Object.fromEntries(fields.filter(k=>Object.hasOwn(value,k)).map(k=>[k,clean(value[k])]));
@@ -230,6 +251,7 @@ const tools = [
  ...managementTools,
  ...lifecycleTools,
  ...rbacTools,
+ ...flowTools,
  {name:'auth0_list_google_connections',description:'Inspect Google social connections without returning credentials.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
  {name:'auth0_enable_application_google',description:'Enable an existing Google connection for a specified application in this tenant.',inputSchema:{type:'object',properties:{client_id:{type:'string'},connection_id:{type:'string'},confirm:{type:'boolean',enum:[true]}},required:['client_id','connection_id','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true}},
  {name:'auth0_list_login_actions',description:'Inspect post-login Action bindings without returning code or secrets.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
@@ -252,7 +274,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.3.3'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.3.4'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     try {
@@ -266,14 +288,15 @@ export default async function handler(req,res) {
       const token = await managementToken(s);
       const get = path => json(s.issuer+'api/v2/'+path,{headers:{Authorization:'Bearer '+token}});
       let data;
-      if(name.startsWith('auth0_manage_')||lifecycleTools.some(t=>t.name===name)||rbacTools.some(t=>t.name===name)){
-        const plan=name.startsWith('auth0_manage_')?managementPlan(name,args):rbacTools.some(t=>t.name===name)?rbacPlan(name,args,env):lifecyclePlan(name,args);
+      if(name.startsWith('auth0_manage_')||lifecycleTools.some(t=>t.name===name)||rbacTools.some(t=>t.name===name)||flowTools.some(t=>t.name===name)){
+        const plan=name.startsWith('auth0_manage_')?managementPlan(name,args):rbacTools.some(t=>t.name===name)?rbacPlan(name,args,env):flowTools.some(t=>t.name===name)?flowPlan(name,args,env):lifecyclePlan(name,args);
         protectWrite(plan,args,env);
         await checkOwnerRole(plan,args,env,get);
         diagnostic('management_requested',{operation:name});
         const response=await fetch(s.issuer+'api/v2/'+plan.path,{method:plan.method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(plan.body?{body:JSON.stringify(plan.body)}:{}),redirect:'error',signal:AbortSignal.timeout(10000)});
         if(!response.ok) throw new Error('Management API HTTP '+response.status);
-        data=response.status===204?{success:true}:projectResult(await response.json(),plan.output);
+        const raw=await response.text();
+        data=raw?projectResult(JSON.parse(raw),plan.output):{success:true};
         diagnostic('management_succeeded',{operation:name});
       } else if (name==='auth0_list_google_connections') {
         const connections = await get('connections?strategy=google-oauth2&fields=id,name,strategy&include_fields=true');
