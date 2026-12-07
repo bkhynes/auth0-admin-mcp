@@ -121,7 +121,7 @@ export function lifecyclePlan(name,args){
 export function protectWrite(plan,args,config){
   if(plan.method==='GET') return;
   if(plan.resource==='tenant') throw new Error('Tenant writes disabled pending lockout protection review');
-  if(plan.resource==='roles'&&plan.op!=='create') throw new Error('Protected role changes require membership preflight');
+  if(plan.resource==='roles'&&plan.op!=='create'&&!['assign_role_permissions','remove_role_permissions','update','delete'].includes(plan.op)) throw new Error('Protected role changes require membership preflight');
   if(plan.resource==='users'&&args.id===config.MCP_OWNER_SUB) throw new Error('Protected owner');
   if(plan.resource==='applications'||plan.resource==='grants'||plan.resource==='apis'||plan.resource==='connections'||plan.resource==='actions'){
     if(plan.op==='create'&&plan.resource!=='grants') return;
@@ -157,12 +157,27 @@ export function rbacPlan(name,args,config){
    if(!config.MCP_OWNER_SUB||!config.MCP_PROTECTED_RESOURCE_IDS) throw new Error('Protected resource inventory required');
    const protectedIds=new Set(config.MCP_PROTECTED_RESOURCE_IDS.split(',').map(x=>x.trim()).filter(Boolean));
    if(!protectedIds.size||args.id===config.MCP_OWNER_SUB||protectedIds.has(args.id)) throw new Error('Protected resource');
-   if(resource==='roles') throw new Error('Role permission writes disabled pending owner membership preflight');
+   if(resource==='roles'&&kind!=='permissions') throw new Error('Invalid role operation');
    if(!args[kind].length) throw new Error('Invalid empty assignment');
    if(kind==='roles'&&args.roles.some(x=>!/^rol_[A-Za-z0-9]+$/.test(x)||protectedIds.has(x))) throw new Error('Invalid or protected role');
    if(kind==='permissions'&&args.permissions.some(x=>x.resource_server_identifier===config.MCP_AUDIENCE||protectedIds.has(x.resource_server_identifier)||x.permission_name==='admin:diagnose')) throw new Error('Protected permission');
  }
  return {method,path,body:method==='GET'?undefined:{[kind]:args[kind]},output:kind==='roles'?['id','name','description']:['permission_name','description','resource_server_identifier','resource_server_name'],resource,op:key};
+}
+
+
+export async function checkOwnerRole(plan,args,config,get){
+ if(plan.resource!=='roles'||plan.method==='GET'||plan.op==='create') return;
+ if(!config.MCP_OWNER_SUB||!config.MCP_PROTECTED_RESOURCE_IDS) throw new Error('Protected resource inventory required');
+ if(config.MCP_PROTECTED_RESOURCE_IDS.split(',').map(x=>x.trim()).includes(args.id)) throw new Error('Protected role');
+ for(let page=0;page<100;page++){
+   const result=await get('users/'+encodeURIComponent(config.MCP_OWNER_SUB)+'/roles?'+new URLSearchParams({page:String(page),per_page:'50'}));
+   const roles=Array.isArray(result)?result:result?.roles;
+   if(!Array.isArray(roles)||roles.some(x=>typeof x?.id!=='string')) throw new Error('Protected role inventory unavailable');
+   if(roles.some(x=>x.id===args.id)) throw new Error('Protected owner role');
+   if(roles.length<50) return;
+ }
+ throw new Error('Protected role inventory incomplete');
 }
 
 const operations = ['list','get','create','update','delete'];
@@ -237,7 +252,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.3.2'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.3.3'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     try {
@@ -254,6 +269,7 @@ export default async function handler(req,res) {
       if(name.startsWith('auth0_manage_')||lifecycleTools.some(t=>t.name===name)||rbacTools.some(t=>t.name===name)){
         const plan=name.startsWith('auth0_manage_')?managementPlan(name,args):rbacTools.some(t=>t.name===name)?rbacPlan(name,args,env):lifecyclePlan(name,args);
         protectWrite(plan,args,env);
+        await checkOwnerRole(plan,args,env,get);
         diagnostic('management_requested',{operation:name});
         const response=await fetch(s.issuer+'api/v2/'+plan.path,{method:plan.method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(plan.body?{body:JSON.stringify(plan.body)}:{}),redirect:'error',signal:AbortSignal.timeout(10000)});
         if(!response.ok) throw new Error('Management API HTTP '+response.status);
