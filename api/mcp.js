@@ -67,6 +67,73 @@ export const catalog = {
   grants: ['client-grants', ['client_id','audience','scope'], ['id','client_id','audience','scope']],
   tenant: ['tenants/settings', ['friendly_name','support_email','support_url','default_directory','default_audience','session_lifetime','idle_session_lifetime'], ['friendly_name','support_email','support_url','default_directory','default_audience','session_lifetime','idle_session_lifetime']]
 };
+
+const stringField = {type:'string',minLength:1,maxLength:4096};
+const boolField = {type:'boolean'};
+const arrayOf = items => ({type:'array',maxItems:100,items});
+const objectOf = (properties,required=[]) => ({type:'object',properties,required,additionalProperties:false});
+const fieldSchemas = {
+  callbacks:arrayOf(stringField),allowed_logout_urls:arrayOf(stringField),web_origins:arrayOf(stringField),
+  grant_types:arrayOf(stringField),realms:arrayOf(stringField),scope:arrayOf(stringField),
+  oidc_conformant:boolField,is_domain_connection:boolField,blocked:boolField,email_verified:boolField,allow_offline_access:boolField,
+  token_lifetime:{type:'integer',minimum:1,maximum:2592000},session_lifetime:{type:'number',minimum:0},idle_session_lifetime:{type:'number',minimum:0},
+  code:{type:'string',minLength:1,maxLength:100000},
+  supported_triggers:arrayOf(objectOf({id:stringField,version:stringField},['id','version'])),
+  dependencies:arrayOf(objectOf({name:stringField,version:stringField},['name','version'])),
+  scopes:arrayOf(objectOf({value:stringField,description:stringField},['value']))
+};
+export function validateInput(value,schema) {
+  const fail=()=>{throw new Error('Invalid arguments or field value');};
+  if(schema.enum&&!schema.enum.includes(value)) fail();
+  if(schema.type==='object'){
+    if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!Object.hasOwn(schema.properties,k))) fail();
+    if((schema.required??[]).some(k=>!Object.hasOwn(value,k))) fail();
+    for(const [k,v] of Object.entries(value)) validateInput(v,schema.properties[k]);
+  } else if(schema.type==='array'){
+    if(!Array.isArray(value)||value.length>(schema.maxItems??100)) fail();
+    for(const v of value) validateInput(v,schema.items);
+  } else if(schema.type==='string'){
+    if(typeof value!=='string'||value.length<(schema.minLength??1)||value.length>(schema.maxLength??4096)) fail();
+  } else if(schema.type==='boolean'){if(typeof value!=='boolean') fail();}
+  else if(schema.type==='integer'||schema.type==='number'){
+    if(typeof value!=='number'||!Number.isFinite(value)||(schema.type==='integer'&&!Number.isSafeInteger(value))||value<(schema.minimum??-Infinity)||value>(schema.maximum??Infinity)) fail();
+  } else fail();
+}
+const actionOutput=['id','name','runtime','status','deployed','created_at','updated_at','version','number','built_at'];
+const lifecycleSpecs={
+  list_action_versions:['GET', '/versions',false],
+  get_action_version:['GET','/versions/:version',true],
+  deploy_action:['POST','/deploy',false],
+  rollback_action:['POST','/versions/:version/deploy',true]
+};
+const lifecycleTools=Object.entries(lifecycleSpecs).map(([key,[method,,version]])=>{
+  const props={id:stringField,...(version?{version_id:stringField}:{}),...(method==='POST'?{confirm:{type:'boolean',enum:[true]}}:{})};
+  return {name:'auth0_'+key,description:key.replaceAll('_',' ')+'; deployment requires confirmation and protected-action configuration.',inputSchema:objectOf(props,Object.keys(props)),annotations:{readOnlyHint:method==='GET',destructiveHint:method!=='GET'}};
+});
+export function lifecyclePlan(name,args){
+  const key=name.slice(6),spec=lifecycleSpecs[key];
+  if(!Object.hasOwn(lifecycleSpecs,key)) throw new Error('Unknown operation');
+  const tool=lifecycleTools.find(t=>t.name===name);
+  validateInput(args,tool.inputSchema);
+  for(const id of [args.id,...(spec[2]?[args.version_id]:[])]) if(!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new Error('Invalid resource ID');
+  return {method:spec[0],path:'actions/actions/'+args.id+spec[1].replace(':version',args.version_id??''),output:actionOutput,resource:'actions',op:key,id:args.id};
+}
+export function protectWrite(plan,args,config){
+  if(plan.method==='GET') return;
+  if(plan.resource==='tenant') throw new Error('Tenant writes disabled pending lockout protection review');
+  if(plan.resource==='users'&&args.id===config.MCP_OWNER_SUB) throw new Error('Protected owner');
+  if(plan.resource==='applications'||plan.resource==='grants'||plan.resource==='apis'||plan.resource==='connections'||plan.resource==='actions'){
+    if(plan.op==='create'&&plan.resource!=='grants') return;
+    const raw=config.MCP_PROTECTED_RESOURCE_IDS;
+    if(!raw||!config.AUTH0_M2M_CLIENT_ID) throw new Error('Protected resource inventory required');
+    const ids=new Set(raw.split(',').map(x=>x.trim()).filter(Boolean));
+    if(!ids.size) throw new Error('Protected resource inventory required');
+    ids.add(config.AUTH0_M2M_CLIENT_ID);ids.add(config.MCP_AUDIENCE);
+    if(plan.resource==='grants') throw new Error('Grant writes disabled pending target preflight');
+    if(ids.has(args.id)||ids.has(args.client_id)) throw new Error('Protected resource');
+  }
+}
+
 const operations = ['list','get','create','update','delete'];
 const managementTools = Object.entries(catalog).flatMap(([resource]) =>
   operations.filter(op=>resource==='tenant'?['get','update'].includes(op):true).map(op=>{
@@ -74,7 +141,7 @@ const managementTools = Object.entries(catalog).flatMap(([resource]) =>
     const properties={};
     if(resource!=='tenant'&&['get','update','delete'].includes(op)) properties.id={type:'string'};
     if(op==='list') properties.page={type:'integer',minimum:0,maximum:100};
-    if(['create','update'].includes(op)) properties.fields={type:'object',properties:Object.fromEntries(catalog[resource][1].map(k=>[k,{}])),additionalProperties:false};
+    if(['create','update'].includes(op)) properties.fields={type:'object',properties:Object.fromEntries(catalog[resource][1].map(k=>[k,fieldSchemas[k]??stringField])),additionalProperties:false};
     if(write) properties.confirm={type:'boolean',enum:[true]};
     return {name:'auth0_manage_'+op+'_'+resource,description:op+' '+resource+' in the authenticated tenant. Writes require confirmation.',inputSchema:{type:'object',properties,required:Object.keys(properties).filter(k=>k!=='page'),additionalProperties:false},annotations:{readOnlyHint:!write,destructiveHint:write}};
   }));
@@ -84,6 +151,7 @@ export function managementPlan(name,args) {
   const [,op,resource]=match;
   const tool=managementTools.find(t=>t.name===name);
   if(!tool || !args || typeof args!=='object'||Array.isArray(args)||Object.keys(args).some(k=>!Object.hasOwn(tool.inputSchema.properties,k))||tool.inputSchema.required.some(k=>!Object.hasOwn(args,k))) throw new Error('Invalid arguments');
+  validateInput(args,tool.inputSchema);
   const [base,allowed,output]=catalog[resource];
   const method={list:'GET',get:'GET',create:'POST',update:'PATCH',delete:'DELETE'}[op];
   if(method!=='GET'&&args.confirm!==true) throw new Error('Explicit confirmation required');
@@ -106,14 +174,15 @@ export function managementPlan(name,args) {
 export function projectResult(value,fields){
   if(Array.isArray(value)) return value.map(v=>projectResult(v,fields));
   if(!value||typeof value!=='object') return {};
-  const collection=['actions','users','roles','clients','connections','resource_servers','client_grants'].find(k=>Array.isArray(value[k]));
+  const collection=['actions','users','roles','clients','connections','resource_servers','client_grants','versions'].find(k=>Array.isArray(value[k]));
   if(collection) return {items:projectResult(value[collection],fields)};
-  const clean=v=>Array.isArray(v)?v.map(clean):v&&typeof v==='object'?Object.fromEntries(Object.entries(v).filter(([k])=>! /secret|password|token|credential|private.key/i.test(k)).map(([k,x])=>[k,clean(x)])):v;
+  const clean=v=>Array.isArray(v)?v.map(clean):v&&typeof v==='object'?Object.fromEntries(Object.entries(v).filter(([k])=>! /secret|password|credential|private.key|access.token|refresh.token|id.token|authorization|api.key/i.test(k)).map(([k,x])=>[k,clean(x)])):v;
   return Object.fromEntries(fields.filter(k=>Object.hasOwn(value,k)).map(k=>[k,clean(value[k])]));
 }
 
 const tools = [
  ...managementTools,
+ ...lifecycleTools,
  {name:'auth0_list_google_connections',description:'Inspect Google social connections without returning credentials.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
  {name:'auth0_enable_application_google',description:'Enable an existing Google connection for a specified application in this tenant.',inputSchema:{type:'object',properties:{client_id:{type:'string'},connection_id:{type:'string'},confirm:{type:'boolean',enum:[true]}},required:['client_id','connection_id','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true}},
  {name:'auth0_list_login_actions',description:'Inspect post-login Action bindings without returning code or secrets.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
@@ -136,7 +205,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.3.0'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.3.1'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     try {
@@ -144,13 +213,15 @@ export default async function handler(req,res) {
       if (!tools.some(t=>t.name===name)) throw new Error('Restricted tool');
       const definition = tools.find(t=>t.name===name);
       if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k=>!Object.hasOwn(definition.inputSchema.properties,k))) throw new Error('Invalid arguments');
+      validateInput(args,definition.inputSchema);
       const id = args.client_id;
       if (['auth0_get_application','auth0_list_logs','auth0_enable_application_google'].includes(name) && (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id))) throw new Error('Invalid client ID');
       const token = await managementToken(s);
       const get = path => json(s.issuer+'api/v2/'+path,{headers:{Authorization:'Bearer '+token}});
       let data;
-      if(name.startsWith('auth0_manage_')){
-        const plan=managementPlan(name,args);
+      if(name.startsWith('auth0_manage_')||lifecycleTools.some(t=>t.name===name)){
+        const plan=name.startsWith('auth0_manage_')?managementPlan(name,args):lifecyclePlan(name,args);
+        protectWrite(plan,args,env);
         diagnostic('management_requested',{operation:name});
         const response=await fetch(s.issuer+'api/v2/'+plan.path,{method:plan.method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(plan.body?{body:JSON.stringify(plan.body)}:{}),redirect:'error',signal:AbortSignal.timeout(10000)});
         if(!response.ok) throw new Error('Management API HTTP '+response.status);
@@ -164,6 +235,7 @@ export default async function handler(req,res) {
         data=(result.bindings ?? []).map(b=>({id:b.id,display_name:b.display_name,action_id:b.action?.id}));
       } else if (name==='auth0_enable_application_google') {
         if (args.confirm!==true || typeof args.connection_id!=='string' || !/^con_[A-Za-z0-9]{1,128}$/.test(args.connection_id)) throw new Error('Invalid connection or confirmation');
+        protectWrite({method:'PATCH',resource:'connections',op:'update'},{id:args.connection_id,client_id:id},env);
         const base='connections/'+encodeURIComponent(args.connection_id);
         const connection=await get(base+'?fields=id,strategy&include_fields=true');
         if(connection.strategy!=='google-oauth2') throw new Error('Only Google social connections allowed');
@@ -185,7 +257,7 @@ export default async function handler(req,res) {
         data=(await get('logs?'+q)).map(l=>({date:l.date,type:l.type,description:l.description,client_id:l.client_id,log_id:l.log_id}));
       }
       return {content:[{type:'text',text:JSON.stringify(data)}]};
-    } catch(e) {return {isError:true,content:[{type:'text',text:'Auth0 request failed: '+e.message}]};}
+    } catch(e) {diagnostic('management_failed');return {isError:true,content:[{type:'text',text:'Auth0 request failed: '+(/^(Invalid|Protected|Explicit|Grant writes|Tenant writes|Password changes|Management API HTTP|Upstream HTTP|Only Google|Target application)/.test(e.message)?e.message:'Operation rejected')}]};}
   });
   const transport = new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
   try {await server.connect(transport);await transport.handleRequest(req,res,req.body);diagnostic('mcp_response',{status:res.statusCode});}
