@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
+import {checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
 describe('remote MCP security',()=>{
 it('rejects nested unknown fields',()=>expect(()=>managementPlan('auth0_manage_create_actions',{confirm:true,fields:{supported_triggers:[{id:'post-login',version:'v3',extra:true}]}})).toThrow());
 it('rejects incorrect types',()=>expect(()=>managementPlan('auth0_manage_update_users',{id:'auth0|1',confirm:true,fields:{blocked:'true'}})).toThrow());
@@ -21,6 +21,9 @@ describe('RBAC plans',()=>{
  it('assigns role with explicit confirmation',()=>expect(rbacPlan('auth0_assign_user_roles',{id:'auth0|other',roles:['rol_reader'],confirm:true},config).body).toEqual({roles:['rol_reader']}));
  it('blocks owner changes',()=>expect(()=>rbacPlan('auth0_remove_user_roles',{id:'auth0|owner',roles:['rol_reader'],confirm:true},config)).toThrow());
  it('blocks protected role assignment',()=>expect(()=>rbacPlan('auth0_assign_user_roles',{id:'auth0|other',roles:['rol_protected'],confirm:true},config)).toThrow());
- it('blocks role permission writes until preflight',()=>expect(()=>rbacPlan('auth0_remove_role_permissions',{id:'rol_reader',permissions:[{resource_server_identifier:'api',permission_name:'read'}],confirm:true},config)).toThrow());
+ it('blocks owner role permissions during preflight',async()=>{const args={id:'rol_reader',permissions:[{resource_server_identifier:'api',permission_name:'read'}],confirm:true};await expect(checkOwnerRole(rbacPlan('auth0_remove_role_permissions',args,config),args,config,async()=>[{id:'rol_reader'}])).rejects.toThrow();});
  it('blocks connector permission changes',()=>expect(()=>rbacPlan('auth0_assign_user_permissions',{id:'auth0|other',permissions:[{resource_server_identifier:config.MCP_AUDIENCE,permission_name:'admin:diagnose'}],confirm:true},config)).toThrow());
 });
+
+it('fails closed on malformed owner membership',async()=>{await expect(checkOwnerRole({resource:'roles',method:'DELETE',op:'delete'},{id:'rol_test'},{MCP_OWNER_SUB:'owner',MCP_PROTECTED_RESOURCE_IDS:'other'},async()=>({}))).rejects.toThrow();});
+it('permits unrelated role after membership check',async()=>{await expect(checkOwnerRole({resource:'roles',method:'DELETE',op:'delete'},{id:'rol_test'},{MCP_OWNER_SUB:'owner',MCP_PROTECTED_RESOURCE_IDS:'other'},async()=>[{id:'rol_other'}])).resolves.toBeUndefined();});
