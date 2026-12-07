@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {provisioningPlan,connectionOptionsPlan,checkTrigger,recoveryPlan,checkGrant,flowPlan,checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
+import {auditRecord,persistAudit,provisioningPlan,connectionOptionsPlan,checkTrigger,recoveryPlan,checkGrant,flowPlan,checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
 describe('remote MCP security',()=>{
 it('rejects nested unknown fields',()=>expect(()=>managementPlan('auth0_manage_create_actions',{confirm:true,fields:{supported_triggers:[{id:'post-login',version:'v3',extra:true}]}})).toThrow());
 it('rejects incorrect types',()=>expect(()=>managementPlan('auth0_manage_update_users',{id:'auth0|1',confirm:true,fields:{blocked:'true'}})).toThrow());
@@ -77,4 +77,18 @@ describe('provisioning and connection options',()=>{
  it('preserves existing database options',async()=>{const p=await connectionOptionsPlan({id:'con_test',strategy:'auth0',options:{requires_username:true},confirm:true},config,async()=>connection);expect(p.body.options).toEqual({disable_signup:false,requires_username:true});});
  it('rejects arbitrary options',async()=>{await expect(connectionOptionsPlan({id:'con_test',strategy:'auth0',options:{client_secret:'x'},confirm:true},config,async()=>connection)).rejects.toThrow();});
  it('rejects masked provider credential updates',async()=>{await expect(connectionOptionsPlan({id:'con_test',strategy:'google-oauth2',options:{scope:['email']},confirm:true},config,async()=>({...connection,strategy:'google-oauth2'}))).rejects.toThrow();});
+});
+
+describe('private audit persistence',()=>{
+ const id='12345678-1234-4234-8234-123456789abc';
+ const record=auditRecord('auth0_manage_update_users','requested',id);
+ it('stores only allowlisted metadata in private immutable blobs',async()=>{
+ let saved;await persistAudit({...record,password:'never-store',secret:'never-store'},{BLOB_READ_WRITE_TOKEN:'test-token'},undefined,async(...args)=>{saved=args;});
+ expect(saved[0]).toBe('audit/v1/'+id+'/requested.json');expect(JSON.parse(saved[1])).toEqual(record);
+ expect(saved[2]).toMatchObject({access:'private',allowOverwrite:false,addRandomSuffix:false});
+ });
+ it('fails closed when storage rejects',async()=>{await expect(persistAudit(record,{BLOB_READ_WRITE_TOKEN:'test'},undefined,async()=>{throw Error('unavailable')})).rejects.toThrow();});
+ it('fails closed without configured storage',async()=>{await expect(persistAudit(record,{})).rejects.toThrow();});
+ it('rejects path injection in correlation ID',()=>expect(()=>auditRecord('auth0_manage_update_users','requested','../bad')).toThrow());
+ it('rejects unknown phases',()=>expect(()=>auditRecord('auth0_manage_update_users','unknown',id)).toThrow());
 });
