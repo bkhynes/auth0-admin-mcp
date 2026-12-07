@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {recoveryPlan,checkGrant,flowPlan,checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
+import {checkTrigger,recoveryPlan,checkGrant,flowPlan,checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
 describe('remote MCP security',()=>{
 it('rejects nested unknown fields',()=>expect(()=>managementPlan('auth0_manage_create_actions',{confirm:true,fields:{supported_triggers:[{id:'post-login',version:'v3',extra:true}]}})).toThrow());
 it('rejects incorrect types',()=>expect(()=>managementPlan('auth0_manage_update_users',{id:'auth0|1',confirm:true,fields:{blocked:'true'}})).toThrow());
@@ -53,4 +53,16 @@ describe('password recovery',()=>{
  it('rejects owner recovery',async()=>{await expect(recoveryPlan({...args,user_id:'auth0|owner'},config,async()=>user)).rejects.toThrow();});
  it('rejects mismatched user',async()=>{await expect(recoveryPlan(args,config,async()=>({...user,user_id:'auth0|different'}))).rejects.toThrow();});
  it('rejects missing confirmation',async()=>{await expect(recoveryPlan({...args,confirm:false},config,async()=>user)).rejects.toThrow();});
+});
+
+describe('guarded trigger updates and tenant profile',()=>{
+ const config={MCP_PROTECTED_RESOURCE_IDS:'protected',MCP_WRITABLE_TRIGGERS:'post-user-registration'};
+ const args={trigger_id:'post-user-registration',bindings:[{action_id:'action1',display_name:'Welcome'}],confirm:true};
+ it('constructs ordered Action references',()=>expect(flowPlan('auth0_update_trigger_bindings',args,config).body).toEqual({bindings:[{ref:{type:'action_id',value:'action1'},display_name:'Welcome'}]}));
+ it('blocks login trigger modifications',()=>expect(()=>flowPlan('auth0_update_trigger_bindings',{...args,trigger_id:'post-login'},{...config,MCP_WRITABLE_TRIGGERS:'post-login'})).toThrow());
+ it('blocks duplicate actions',()=>expect(()=>flowPlan('auth0_update_trigger_bindings',{...args,bindings:[args.bindings[0],args.bindings[0]]},config)).toThrow());
+ it('blocks replacement of protected binding',async()=>{await expect(checkTrigger(flowPlan('auth0_update_trigger_bindings',args,config),args,config,async()=>({bindings:[{action:{id:'protected'}}]}))).rejects.toThrow();});
+ it('validates deployed Action',async()=>{await expect(checkTrigger(flowPlan('auth0_update_trigger_bindings',args,config),args,config,async p=>p.endsWith('/bindings')?{bindings:[]}:{id:'action1',deployed:true,supported_triggers:[{id:args.trigger_id}]})).resolves.toBeUndefined();});
+ it('allows tenant display settings',()=>expect(()=>protectWrite({resource:'tenant',method:'PATCH',body:{friendly_name:'Example'}},{},{})).not.toThrow());
+ it('blocks tenant audience changes',()=>expect(()=>protectWrite({resource:'tenant',method:'PATCH',body:{default_audience:'api'}},{},{})).toThrow());
 });
