@@ -36,3 +36,9 @@ Continue implementation without routine acceptance; commit to main and verify au
 - Server-generated database provisioning and restricted database option merge (4d3c0d0), regression coverage (6c346f4).
 - Acknowledged external audit requirement (c0c5f82); private Blob SDK (98ce21a); private non-overwriting audit records (bdb602e); five audit tests (7f2df85); ESLint correction (d683b07).
 - Owner-authenticated protection status and synthetic audit storage probe (52fd382); both CI workflows and production deployment verified, live probe pending.
+
+## Authentication activation evidence — 2026-12-07
+- Auth0 Admin MCP inventory active: production dpl_GUxsBeTETggjUmz7z2WZMRxAWZzc READY; live diagnostics confirmed 11 protected identifiers, owner and management configuration, private audit configuration.
+- RenderPilot Google owner Action de16c455-513e-469c-bc9a-c98323b1ab27 version 85384649-beb2-4c65-b5a6-b4f67b7cf0d4 verified deployed:true. Post-login binding and actual delegated Google consent remain unverified.
+- Auth0 Admin MCP commit 9613966 adds narrowly scoped reviewed Action binding, refuses unrelated bindings and preserves general post-login prohibition; 29c5daf adds five regression cases. Remote MCP regression workflow 47777411053 succeeded; upstream workflow 47777411051 was in progress. New tool not yet discovered in ChatGPT.
+- Vercel rejected new API deployment HTTP 402 api-deployments-free-per-day (100/day, retryAfter 86400). No billing changes or bypass. Next verify new deployment, authenticated discovery, binding and actual Google owner consent; do not declare authentication complete before then.
