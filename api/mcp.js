@@ -120,7 +120,7 @@ export function lifecyclePlan(name,args){
 }
 export function protectWrite(plan,args,config){
   if(plan.method==='GET') return;
-  if(plan.resource==='tenant') throw new Error('Tenant writes disabled pending lockout protection review');
+  if(plan.resource==='tenant'&&Object.keys(plan.body??{}).some(k=>!['friendly_name','support_email','support_url'].includes(k))) throw new Error('Tenant writes restricted to support and display settings');
   if(plan.resource==='roles'&&plan.op!=='create'&&!['assign_role_permissions','remove_role_permissions','update','delete'].includes(plan.op)) throw new Error('Protected role changes require membership preflight');
   if(plan.resource==='users'&&args.id===config.MCP_OWNER_SUB) throw new Error('Protected owner');
   if(plan.resource==='applications'||plan.resource==='grants'||plan.resource==='apis'||plan.resource==='connections'||plan.resource==='actions'){
@@ -183,6 +183,7 @@ export async function checkOwnerRole(plan,args,config,get){
 
 const triggerId={type:'string',minLength:1,maxLength:100};
 const flowTools=[
+ {name:'auth0_update_trigger_bindings',description:'Replace ordered bindings on an explicitly allowed non-protected trigger. Requires confirmation.',inputSchema:objectOf({trigger_id:triggerId,bindings:arrayOf(objectOf({action_id:stringField,display_name:stringField},['action_id','display_name'])),confirm:{type:'boolean',enum:[true]}},['trigger_id','bindings','confirm']),annotations:{readOnlyHint:false,destructiveHint:true}},
  {name:'auth0_list_triggers',description:'List supported Action triggers',inputSchema:objectOf({}),annotations:{readOnlyHint:true}},
  {name:'auth0_list_trigger_bindings',description:'Inspect ordered Action bindings for a trigger',inputSchema:objectOf({trigger_id:triggerId},['trigger_id']),annotations:{readOnlyHint:true}},
  {name:'auth0_set_connection_application',description:'Enable or disable a connection for an application; protected inventory required',inputSchema:objectOf({connection_id:stringField,client_id:stringField,enabled:boolField,confirm:{type:'boolean',enum:[true]}},['connection_id','client_id','enabled','confirm']),annotations:{readOnlyHint:false,destructiveHint:true}}
@@ -195,6 +196,14 @@ export function flowPlan(name,args,config){
  if(name==='auth0_list_trigger_bindings'){
    if(!/^[a-z][a-z0-9-]{0,99}$/.test(args.trigger_id)) throw new Error('Invalid trigger ID');
    return {method:'GET',path:'actions/triggers/'+args.trigger_id+'/bindings',output:['id','display_name','action']};
+ }
+ if(name==='auth0_update_trigger_bindings'){
+   if(!/^[a-z][a-z0-9-]{0,99}$/.test(args.trigger_id)) throw new Error('Invalid trigger ID');
+   if(!['post-user-registration','post-change-password'].includes(args.trigger_id)||!(config.MCP_WRITABLE_TRIGGERS??'').split(',').map(x=>x.trim()).includes(args.trigger_id)) throw new Error('Protected trigger');
+   const ids=new Set((config.MCP_PROTECTED_RESOURCE_IDS??'').split(',').map(x=>x.trim()).filter(Boolean));
+   if(!ids.size) throw new Error('Protected resource inventory required');
+   if(args.bindings.some(b=>! /^[A-Za-z0-9_-]{1,128}$/.test(b.action_id)||ids.has(b.action_id))||new Set(args.bindings.map(b=>b.action_id)).size!==args.bindings.length) throw new Error('Invalid or protected Action binding');
+   return {method:'PATCH',path:'actions/triggers/'+args.trigger_id+'/bindings',body:{bindings:args.bindings.map(b=>({ref:{type:'action_id',value:b.action_id},display_name:b.display_name}))},output:['id','display_name','action'],resource:'triggers',op:'replace'};
  }
  if(!/^con_[A-Za-z0-9]+$/.test(args.connection_id)||!/^[A-Za-z0-9_-]{1,128}$/.test(args.client_id)) throw new Error('Invalid resource ID');
  protectWrite({method:'PATCH',resource:'connections',op:'update'},{id:args.connection_id,client_id:args.client_id},config);
@@ -225,6 +234,19 @@ export async function recoveryPlan(args,config,get){
  const identity=user.identities?.find(i=>i.provider==='auth0'&&'auth0|'+i.user_id===args.user_id);
  if(!identity||typeof identity.connection!=='string') throw new Error('Invalid database identity');
  return {client_id:args.client_id,email:user.email,connection:identity.connection};
+}
+
+
+export async function checkTrigger(plan,args,config,get){
+ if(plan.resource!=='triggers'||plan.method==='GET') return;
+ const ids=new Set((config.MCP_PROTECTED_RESOURCE_IDS??'').split(',').map(x=>x.trim()).filter(Boolean));
+ const current=await get(plan.path);
+ if(!ids.size||!Array.isArray(current?.bindings)||current.bindings.some(b=>typeof b?.action?.id!=='string'||ids.has(b.action.id))) throw new Error('Protected trigger inventory unavailable or contains protected Action');
+ if(current.total!==undefined&&current.total!==current.bindings.length) throw new Error('Protected trigger inventory incomplete');
+ for(const b of args.bindings){
+   const action=await get('actions/actions/'+b.action_id);
+   if(action.id!==b.action_id||!action.deployed||!Array.isArray(action.supported_triggers)||!action.supported_triggers.some(t=>t.id===args.trigger_id)) throw new Error('Invalid deployed Action for trigger');
+ }
 }
 
 const operations = ['list','get','create','update','delete'];
@@ -301,7 +323,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.3.7'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.3.8'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     try {
@@ -327,6 +349,7 @@ export default async function handler(req,res) {
         protectWrite(plan,args,env);
         await checkOwnerRole(plan,args,env,get);
         await checkGrant(plan,args,env,get);
+        await checkTrigger(plan,args,env,get);
         diagnostic('management_requested',{operation:name});
         const response=await fetch(s.issuer+'api/v2/'+plan.path,{method:plan.method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(plan.body?{body:JSON.stringify(plan.body)}:{}),redirect:'error',signal:AbortSignal.timeout(10000)});
         if(!response.ok) throw new Error('Management API HTTP '+response.status);
