@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {checkGrant,flowPlan,checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
+import {recoveryPlan,checkGrant,flowPlan,checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
 describe('remote MCP security',()=>{
 it('rejects nested unknown fields',()=>expect(()=>managementPlan('auth0_manage_create_actions',{confirm:true,fields:{supported_triggers:[{id:'post-login',version:'v3',extra:true}]}})).toThrow());
 it('rejects incorrect types',()=>expect(()=>managementPlan('auth0_manage_update_users',{id:'auth0|1',confirm:true,fields:{blocked:'true'}})).toThrow());
@@ -42,4 +42,15 @@ describe('grant target preflight',()=>{
  it('rejects management audience grants',async()=>{await expect(checkGrant(plan,{id:'grant'},config,async()=>({client_id:'other',audience:'https://example.auth0.com/api/v2/'}))).rejects.toThrow();});
  it('permits unrelated grants',async()=>{await expect(checkGrant(plan,{id:'grant'},config,async()=>({client_id:'other',audience:'api'}))).resolves.toBeUndefined();});
  it('rejects incomplete upstream data',async()=>{await expect(checkGrant(plan,{id:'grant'},config,async()=>({}))).rejects.toThrow();});
+});
+
+describe('password recovery',()=>{
+ const config={MCP_PROTECTED_RESOURCE_IDS:'protected',AUTH0_M2M_CLIENT_ID:'m2m',MCP_OWNER_SUB:'auth0|owner'};
+ const args={user_id:'auth0|other',client_id:'app',confirm:true};
+ const user={user_id:'auth0|other',email:'example@example.com',email_verified:true,identities:[{provider:'auth0',user_id:'other',connection:'Database'}]};
+ it('uses verified upstream address',async()=>expect(await recoveryPlan(args,config,async()=>user)).toEqual({client_id:'app',email:'example@example.com',connection:'Database'}));
+ it('rejects unverified address',async()=>{await expect(recoveryPlan(args,config,async()=>({...user,email_verified:false}))).rejects.toThrow();});
+ it('rejects owner recovery',async()=>{await expect(recoveryPlan({...args,user_id:'auth0|owner'},config,async()=>user)).rejects.toThrow();});
+ it('rejects mismatched user',async()=>{await expect(recoveryPlan(args,config,async()=>({...user,user_id:'auth0|different'}))).rejects.toThrow();});
+ it('rejects missing confirmation',async()=>{await expect(recoveryPlan({...args,confirm:false},config,async()=>user)).rejects.toThrow();});
 });
