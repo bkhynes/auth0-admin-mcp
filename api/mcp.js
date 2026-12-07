@@ -55,10 +55,9 @@ async function managementToken(s) {
   if (typeof data.access_token !== 'string') throw new Error('Management token unavailable');
   return data.access_token;
 }
-const targetClient = 'NYss4lMV2p9Y6c9Z6baB9sexBNu71ho9';
 const tools = [
  {name:'auth0_list_google_connections',description:'Inspect Google social connections without returning credentials.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
- {name:'auth0_enable_renderpilot_google',description:'Enable an existing Google connection for RenderPilot ChatGPT only.',inputSchema:{type:'object',properties:{connection_id:{type:'string'},confirm:{type:'boolean',enum:[true]}},required:['connection_id','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true}},
+ {name:'auth0_enable_application_google',description:'Enable an existing Google connection for a specified application in this tenant.',inputSchema:{type:'object',properties:{client_id:{type:'string'},connection_id:{type:'string'},confirm:{type:'boolean',enum:[true]}},required:['client_id','connection_id','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true}},
  {name:'auth0_list_login_actions',description:'Inspect post-login Action bindings without returning code or secrets.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
  {name:'auth0_list_applications',description:'List application names and client IDs.',inputSchema:{type:'object',properties:{page:{type:'integer',minimum:0}},additionalProperties:false},annotations:{readOnlyHint:true}},
  {name:'auth0_get_application',description:'Inspect callback URLs and OAuth configuration without exposing secrets.',inputSchema:{type:'object',properties:{client_id:{type:'string'}},required:['client_id'],additionalProperties:false},annotations:{readOnlyHint:true}},
@@ -79,7 +78,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.2.0'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.2.1'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     try {
@@ -88,7 +87,7 @@ export default async function handler(req,res) {
       const definition = tools.find(t=>t.name===name);
       if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k=>!Object.hasOwn(definition.inputSchema.properties,k))) throw new Error('Invalid arguments');
       const id = args.client_id;
-      if (['auth0_get_application','auth0_list_logs'].includes(name) && (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id))) throw new Error('Invalid client ID');
+      if (['auth0_get_application','auth0_list_logs','auth0_enable_application_google'].includes(name) && (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id))) throw new Error('Invalid client ID');
       const token = await managementToken(s);
       const get = path => json(s.issuer+'api/v2/'+path,{headers:{Authorization:'Bearer '+token}});
       let data;
@@ -98,18 +97,18 @@ export default async function handler(req,res) {
       } else if (name==='auth0_list_login_actions') {
         const result=await get('actions/triggers/post-login/bindings');
         data=(result.bindings ?? []).map(b=>({id:b.id,display_name:b.display_name,action_id:b.action?.id}));
-      } else if (name==='auth0_enable_renderpilot_google') {
+      } else if (name==='auth0_enable_application_google') {
         if (args.confirm!==true || typeof args.connection_id!=='string' || !/^con_[A-Za-z0-9]{1,128}$/.test(args.connection_id)) throw new Error('Invalid connection or confirmation');
         const base='connections/'+encodeURIComponent(args.connection_id);
         const connection=await get(base+'?fields=id,strategy&include_fields=true');
         if(connection.strategy!=='google-oauth2') throw new Error('Only Google social connections allowed');
-        const app=await get('clients/'+targetClient+'?fields=client_id,name&include_fields=true');
-        if(app.client_id!==targetClient || app.name!=='RenderPilot ChatGPT') throw new Error('Target application mismatch');
-        diagnostic('google_enable_requested',{client_id:targetClient,connection_id:args.connection_id});
-        const response=await fetch(s.issuer+'api/v2/'+base+'/clients',{method:'PATCH',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify([{client_id:targetClient,status:true}]),redirect:'error',signal:AbortSignal.timeout(10000)});
+        const app=await get('clients/'+id+'?fields=client_id,name&include_fields=true');
+        if(app.client_id!==id) throw new Error('Target application mismatch');
+        diagnostic('google_enable_requested',{client_id:id,connection_id:args.connection_id});
+        const response=await fetch(s.issuer+'api/v2/'+base+'/clients',{method:'PATCH',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify([{client_id:id,status:true}]),redirect:'error',signal:AbortSignal.timeout(10000)});
         if(!response.ok) throw new Error('Connection update HTTP '+response.status);
-        diagnostic('google_enable_succeeded',{client_id:targetClient,connection_id:args.connection_id});
-        data={client_id:targetClient,connection_id:args.connection_id,updateAccepted:true};
+        diagnostic('google_enable_succeeded',{client_id:id,connection_id:args.connection_id});
+        data={client_id:id,connection_id:args.connection_id,updateAccepted:true};
       } else if (name==='auth0_list_applications') {
         const page = args.page ?? 0;
         if (!Number.isSafeInteger(page)||page<0||page>100) throw new Error('Invalid page');
