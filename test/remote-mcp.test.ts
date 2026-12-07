@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {flowPlan,checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
+import {checkGrant,flowPlan,checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
 describe('remote MCP security',()=>{
 it('rejects nested unknown fields',()=>expect(()=>managementPlan('auth0_manage_create_actions',{confirm:true,fields:{supported_triggers:[{id:'post-login',version:'v3',extra:true}]}})).toThrow());
 it('rejects incorrect types',()=>expect(()=>managementPlan('auth0_manage_update_users',{id:'auth0|1',confirm:true,fields:{blocked:'true'}})).toThrow());
@@ -33,4 +33,13 @@ describe('general connections and triggers',()=>{
  it('rejects trigger path injection',()=>expect(()=>flowPlan('auth0_list_trigger_bindings',{trigger_id:'../users'},{})).toThrow());
  it('disables an unrelated connection',()=>expect(flowPlan('auth0_set_connection_application',{connection_id:'con_test',client_id:'app',enabled:false,confirm:true},{AUTH0_M2M_CLIENT_ID:'m2m',MCP_PROTECTED_RESOURCE_IDS:'con_owner'}).body).toEqual([{client_id:'app',status:false}]));
  it('rejects protected connection modifications',()=>expect(()=>flowPlan('auth0_set_connection_application',{connection_id:'con_owner',client_id:'app',enabled:false,confirm:true},{AUTH0_M2M_CLIENT_ID:'m2m',MCP_PROTECTED_RESOURCE_IDS:'con_owner'})).toThrow());
+});
+
+describe('grant target preflight',()=>{
+ const config={MCP_PROTECTED_RESOURCE_IDS:'protected',AUTH0_M2M_CLIENT_ID:'m2m',MCP_AUDIENCE:'https://connector.example',AUTH0_DOMAIN:'example.auth0.com'};
+ const plan={resource:'grants',method:'DELETE',op:'delete'};
+ it('rejects connector management grants',async()=>{await expect(checkGrant(plan,{id:'grant'},config,async()=>({client_id:'m2m',audience:'api'}))).rejects.toThrow();});
+ it('rejects management audience grants',async()=>{await expect(checkGrant(plan,{id:'grant'},config,async()=>({client_id:'other',audience:'https://example.auth0.com/api/v2/'}))).rejects.toThrow();});
+ it('permits unrelated grants',async()=>{await expect(checkGrant(plan,{id:'grant'},config,async()=>({client_id:'other',audience:'api'}))).resolves.toBeUndefined();});
+ it('rejects incomplete upstream data',async()=>{await expect(checkGrant(plan,{id:'grant'},config,async()=>({}))).rejects.toThrow();});
 });
