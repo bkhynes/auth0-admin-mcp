@@ -1,3 +1,4 @@
+import { put as putBlob } from '@vercel/blob';
 import { createPublicKey, verify, randomBytes, randomUUID } from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -283,7 +284,15 @@ export function auditRecord(operation,phase,requestId){
  if(!/^auth0_[a-z_]+$/.test(operation)||!['requested','succeeded','failed'].includes(phase)||! /^[a-f0-9-]{36}$/.test(requestId)) throw new Error('Invalid audit metadata');
  return {schema:1,component:'auth0-admin-mcp',operation,phase,requestId,timestamp:new Date().toISOString()};
 }
-export async function persistAudit(record,config,send=fetch){
+export async function persistAudit(record,config,send=fetch,store=putBlob){
+ const clean=auditRecord(record.operation,record.phase,record.requestId);
+ if(typeof record.timestamp!=='string'||!Number.isFinite(Date.parse(record.timestamp))) throw new Error('Invalid audit timestamp');
+ clean.timestamp=record.timestamp;
+ if(config.BLOB_READ_WRITE_TOKEN){
+   await store('audit/v1/'+clean.requestId+'/'+clean.phase+'.json',JSON.stringify(clean),{access:'private',token:config.BLOB_READ_WRITE_TOKEN,contentType:'application/json',addRandomSuffix:false,allowOverwrite:false});
+   return;
+ }
+ record=clean;
  const endpoint=config.MCP_AUDIT_ENDPOINT;
  if(!endpoint||!config.MCP_AUDIT_TOKEN) throw new Error('Protected audit sink configuration required');
  const url=new URL(endpoint);
@@ -368,7 +377,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.4.0'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.4.1'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     const requestId=randomUUID();
