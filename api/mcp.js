@@ -301,6 +301,14 @@ export async function persistAudit(record,config,send=fetch,store=putBlob){
  if(!response.ok) throw new Error('Protected audit sink unavailable');
 }
 
+
+export function protectionStatus(config){
+ const ids=(config.MCP_PROTECTED_RESOURCE_IDS??'').split(',').map(x=>x.trim()).filter(Boolean);
+ return {inventoryConfigured:ids.length>0,configuredResourceCount:new Set(ids).size,ownerConfigured:Boolean(config.MCP_OWNER_SUB),managementClientConfigured:Boolean(config.AUTH0_M2M_CLIENT_ID),audienceConfigured:Boolean(config.MCP_AUDIENCE),privateAuditConfigured:Boolean(config.BLOB_READ_WRITE_TOKEN)};
+}
+const protectionTool={name:'auth0_get_protection_status',description:'Inspect protection and private audit configuration without exposing identifiers or credentials.',inputSchema:objectOf({}),annotations:{readOnlyHint:true}};
+const auditProbeTool={name:'auth0_verify_audit_storage',description:'Write a synthetic audit record only; no Auth0 tenant changes.',inputSchema:objectOf({confirm:{type:'boolean',enum:[true]}},['confirm']),annotations:{readOnlyHint:false,destructiveHint:false}};
+
 const operations = ['list','get','create','update','delete'];
 const managementTools = Object.entries(catalog).flatMap(([resource]) =>
   operations.filter(op=>resource==='tenant'?['get','update'].includes(op):true).map(op=>{
@@ -355,6 +363,8 @@ const tools = [
  recoveryTool,
  provisioningTool,
  connectionTool,
+ protectionTool,
+ auditProbeTool,
  {name:'auth0_list_google_connections',description:'Inspect Google social connections without returning credentials.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
  {name:'auth0_enable_application_google',description:'Enable an existing Google connection for a specified application in this tenant.',inputSchema:{type:'object',properties:{client_id:{type:'string'},connection_id:{type:'string'},confirm:{type:'boolean',enum:[true]}},required:['client_id','connection_id','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true}},
  {name:'auth0_list_login_actions',description:'Inspect post-login Action bindings without returning code or secrets.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
@@ -377,7 +387,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.4.1'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.4.2'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     const requestId=randomUUID();
@@ -393,6 +403,11 @@ export default async function handler(req,res) {
       if(definition.annotations?.readOnlyHint===false){
         auditOperation=name;
         await persistAudit(auditRecord(name,'requested',requestId),env);
+      }
+      if(name===protectionTool.name) return {content:[{type:'text',text:JSON.stringify(protectionStatus(env))}]};
+      if(name===auditProbeTool.name){
+        await persistAudit(auditRecord(name,'succeeded',requestId),env);
+        return {content:[{type:'text',text:JSON.stringify({verified:true,requestId})}]};
       }
       const token = await managementToken(s);
       const get = path => json(s.issuer+'api/v2/'+path,{headers:{Authorization:'Bearer '+token}});
