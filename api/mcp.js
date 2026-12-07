@@ -130,7 +130,7 @@ export function protectWrite(plan,args,config){
     const ids=new Set(raw.split(',').map(x=>x.trim()).filter(Boolean));
     if(!ids.size) throw new Error('Protected resource inventory required');
     ids.add(config.AUTH0_M2M_CLIENT_ID);ids.add(config.MCP_AUDIENCE);
-    if(plan.resource==='grants') throw new Error('Grant writes disabled pending target preflight');
+    if(plan.resource==='grants') return;
     if(ids.has(args.id)||ids.has(args.client_id)) throw new Error('Protected resource');
   }
 }
@@ -199,6 +199,18 @@ export function flowPlan(name,args,config){
  if(!/^con_[A-Za-z0-9]+$/.test(args.connection_id)||!/^[A-Za-z0-9_-]{1,128}$/.test(args.client_id)) throw new Error('Invalid resource ID');
  protectWrite({method:'PATCH',resource:'connections',op:'update'},{id:args.connection_id,client_id:args.client_id},config);
  return {method:'PATCH',path:'connections/'+args.connection_id+'/clients',body:[{client_id:args.client_id,status:args.enabled}],output:['client_id','status']};
+}
+
+
+export async function checkGrant(plan,args,config,get){
+ if(plan.resource!=='grants'||plan.method==='GET') return;
+ const ids=new Set((config.MCP_PROTECTED_RESOURCE_IDS??'').split(',').map(x=>x.trim()).filter(Boolean));
+ if(!ids.size||!config.AUTH0_M2M_CLIENT_ID||!config.MCP_AUDIENCE||!config.AUTH0_DOMAIN) throw new Error('Protected resource inventory required');
+ ids.add(config.AUTH0_M2M_CLIENT_ID);ids.add(config.MCP_AUDIENCE);ids.add('https://'+config.AUTH0_DOMAIN+'/api/v2/');
+ const target=plan.op==='create'?plan.body:await get('client-grants/'+encodeURIComponent(args.id));
+ if(typeof target?.client_id!=='string'||typeof target?.audience!=='string') throw new Error('Protected grant inventory unavailable');
+ if(ids.has(target.client_id)||ids.has(target.audience)||ids.has(args.id)) throw new Error('Protected grant');
+ if(plan.op==='update'&&Object.keys(plan.body??{}).some(k=>k!=='scope')) throw new Error('Invalid grant update fields');
 }
 
 const operations = ['list','get','create','update','delete'];
@@ -274,7 +286,7 @@ export default async function handler(req,res) {
   if (req.method !== 'POST') {diagnostic('method_not_allowed',{method});res.setHeader('Allow','POST');return res.status(405).end();}
   const rpcMethod = req.body?.method;
   diagnostic('mcp_request',{rpcMethod:['initialize','notifications/initialized','tools/list','tools/call','ping'].includes(rpcMethod)?rpcMethod:'other'});
-  const server = new Server({name:'Auth0 Admin',version:'0.3.4'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Auth0 Admin',version:'0.3.5'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>{diagnostic('tools_listed',{count:tools.length});return {tools};});
   server.setRequestHandler(CallToolRequestSchema,async request=>{
     try {
@@ -292,6 +304,7 @@ export default async function handler(req,res) {
         const plan=name.startsWith('auth0_manage_')?managementPlan(name,args):rbacTools.some(t=>t.name===name)?rbacPlan(name,args,env):flowTools.some(t=>t.name===name)?flowPlan(name,args,env):lifecyclePlan(name,args);
         protectWrite(plan,args,env);
         await checkOwnerRole(plan,args,env,get);
+        await checkGrant(plan,args,env,get);
         diagnostic('management_requested',{operation:name});
         const response=await fetch(s.issuer+'api/v2/'+plan.path,{method:plan.method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(plan.body?{body:JSON.stringify(plan.body)}:{}),redirect:'error',signal:AbortSignal.timeout(10000)});
         if(!response.ok) throw new Error('Management API HTTP '+response.status);
