@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {checkTrigger,recoveryPlan,checkGrant,flowPlan,checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
+import {provisioningPlan,connectionOptionsPlan,checkTrigger,recoveryPlan,checkGrant,flowPlan,checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
 describe('remote MCP security',()=>{
 it('rejects nested unknown fields',()=>expect(()=>managementPlan('auth0_manage_create_actions',{confirm:true,fields:{supported_triggers:[{id:'post-login',version:'v3',extra:true}]}})).toThrow());
 it('rejects incorrect types',()=>expect(()=>managementPlan('auth0_manage_update_users',{id:'auth0|1',confirm:true,fields:{blocked:'true'}})).toThrow());
@@ -65,4 +65,16 @@ describe('guarded trigger updates and tenant profile',()=>{
  it('validates deployed Action',async()=>{await expect(checkTrigger(flowPlan('auth0_update_trigger_bindings',args,config),args,config,async p=>p.endsWith('/bindings')?{bindings:[]}:{id:'action1',deployed:true,supported_triggers:[{id:args.trigger_id}]})).resolves.toBeUndefined();});
  it('allows tenant display settings',()=>expect(()=>protectWrite({resource:'tenant',method:'PATCH',body:{friendly_name:'Example'}},{},{})).not.toThrow());
  it('blocks tenant audience changes',()=>expect(()=>protectWrite({resource:'tenant',method:'PATCH',body:{default_audience:'api'}},{},{})).toThrow());
+});
+
+describe('provisioning and connection options',()=>{
+ const config={MCP_PROTECTED_RESOURCE_IDS:'con_owner',AUTH0_M2M_CLIENT_ID:'m2m'};
+ const args={connection_id:'con_test',email:'user@example.com',confirm:true};
+ const connection={id:'con_test',name:'Database',strategy:'auth0',options:{disable_signup:false}};
+ it('generates password without marking email verified',async()=>{const p=await provisioningPlan(args,config,async()=>connection);expect(p.body.password.length).toBeGreaterThan(32);expect(p.body.email_verified).toBe(false);expect(p.output).not.toContain('password');});
+ it('rejects protected database',async()=>{await expect(provisioningPlan({...args,connection_id:'con_owner'},config,async()=>connection)).rejects.toThrow();});
+ it('rejects non-database provisioning',async()=>{await expect(provisioningPlan(args,config,async()=>({...connection,strategy:'google-oauth2'}))).rejects.toThrow();});
+ it('preserves existing database options',async()=>{const p=await connectionOptionsPlan({id:'con_test',strategy:'auth0',options:{requires_username:true},confirm:true},config,async()=>connection);expect(p.body.options).toEqual({disable_signup:false,requires_username:true});});
+ it('rejects arbitrary options',async()=>{await expect(connectionOptionsPlan({id:'con_test',strategy:'auth0',options:{client_secret:'x'},confirm:true},config,async()=>connection)).rejects.toThrow();});
+ it('rejects masked provider credential updates',async()=>{await expect(connectionOptionsPlan({id:'con_test',strategy:'google-oauth2',options:{scope:['email']},confirm:true},config,async()=>({...connection,strategy:'google-oauth2'}))).rejects.toThrow();});
 });
