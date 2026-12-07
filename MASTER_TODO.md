@@ -32,3 +32,11 @@ Baseline: 745fd679821bf23213c6a0a6b283d39c1fcca605. Remote entry point: api/mcp.
 - [x] Server-generated database user provisioning and restricted database option merging (4d3c0d0), six tests added (6c346f4).
 - [ ] Verify 46-case suite and v0.3.9 deployment.
 - [ ] Complete credential-safe social/enterprise updates, protected inventory configuration, durable auditing and scope manifest. Login-critical trigger writes remain disabled. Provisioning and recovery require live verification with explicit target approval. No credentials or live tenant mutations performed.
+
+## v0.4.0–v0.4.1 audit milestones
+- [x] Required acknowledged audit before administrative writes (c0c5f82); both CI workflows passed.
+- [x] Private Vercel Blob store auth0-admin-audit created and attached; BLOB_READ_WRITE_TOKEN presence verified without reading credentials.
+- [x] Private non-overwriting audit storage implementation (bdb602e).
+- [x] Five audit regression tests; all 51 remote cases passed in run 47770647579 at 7f2df85.
+- [x] Fixed no-param-reassign lint failure (d683b07); fresh CI verification pending.
+- [ ] Live audit persistence smoke test, latest production verification, protected resource inventory, credential-safe provider updates, exact scope manifest and full App-backed discovery remain outstanding.
