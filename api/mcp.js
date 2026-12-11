@@ -397,6 +397,11 @@ const tools = [
  {name:'auth0_get_application',description:'Inspect callback URLs and OAuth configuration without exposing secrets.',inputSchema:{type:'object',properties:{client_id:{type:'string'}},required:['client_id'],additionalProperties:false},annotations:{readOnlyHint:true}},
  {name:'auth0_list_logs',description:'Inspect recent authentication failures for a specific application.',inputSchema:{type:'object',properties:{client_id:{type:'string'}},required:['client_id'],additionalProperties:false},annotations:{readOnlyHint:true}}
 ];
+// Owner-approved, additive-only exception for HomePilot; all generic connection writes remain protected.
+export function protectGoogleEnable(args,config){
+ const approved=args.client_id==='QGuPI6TBmRjJsRlrP2S2kx52YoggJ8y4'&&args.connection_id==='con_BAFD8UiQGDY7ovqq'&&args.confirm===true;
+ protectWrite({method:'PATCH',resource:'connections',op:'update'},approved?{client_id:args.client_id}:{id:args.connection_id,client_id:args.client_id},config);
+}
 const safeApp = a => ({client_id:a.client_id,name:a.name,app_type:a.app_type,callbacks:a.callbacks,grant_types:a.grant_types,allowed_logout_urls:a.allowed_logout_urls,token_endpoint_auth_method:a.token_endpoint_auth_method});
 export default async function handler(req,res) {
   res.setHeader('Cache-Control','no-store');
@@ -482,12 +487,12 @@ export default async function handler(req,res) {
         data=(result.bindings ?? []).map(b=>({id:b.id,display_name:b.display_name,action_id:b.action?.id}));
       } else if (name==='auth0_enable_application_google') {
         if (args.confirm!==true || typeof args.connection_id!=='string' || !/^con_[A-Za-z0-9]{1,128}$/.test(args.connection_id)) throw new Error('Invalid connection or confirmation');
-        protectWrite({method:'PATCH',resource:'connections',op:'update'},{id:args.connection_id,client_id:id},env);
+        protectGoogleEnable(args,env);
         const base='connections/'+encodeURIComponent(args.connection_id);
         const connection=await get(base+'?fields=id,strategy&include_fields=true');
-        if(connection.strategy!=='google-oauth2') throw new Error('Only Google social connections allowed');
+        if(connection.id!==args.connection_id||connection.strategy!=='google-oauth2') throw new Error('Only matching Google social connections allowed');
         const app=await get('clients/'+id+'?fields=client_id,name&include_fields=true');
-        if(app.client_id!==id) throw new Error('Target application mismatch');
+        if(app.client_id!==id||(id==='QGuPI6TBmRjJsRlrP2S2kx52YoggJ8y4'&&app.name!=='HomePilot')) throw new Error('Target application mismatch');
         diagnostic('google_enable_requested',{client_id:id,connection_id:args.connection_id});
         const response=await fetch(s.issuer+'api/v2/'+base+'/clients',{method:'PATCH',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify([{client_id:id,status:true}]),redirect:'error',signal:AbortSignal.timeout(10000)});
         if(!response.ok) throw new Error('Connection update HTTP '+response.status);
