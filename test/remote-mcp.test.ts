@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {auditRecord,persistAudit,provisioningPlan,connectionOptionsPlan,checkTrigger,recoveryPlan,checkGrant,flowPlan,checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
+import {protectGoogleEnable,auditRecord,persistAudit,provisioningPlan,connectionOptionsPlan,checkTrigger,recoveryPlan,checkGrant,flowPlan,checkOwnerRole,rbacPlan,validateInput,lifecyclePlan,managementPlan,protectWrite,projectResult} from '../api/mcp.js';
 describe('remote MCP security',()=>{
 it('rejects nested unknown fields',()=>expect(()=>managementPlan('auth0_manage_create_actions',{confirm:true,fields:{supported_triggers:[{id:'post-login',version:'v3',extra:true}]}})).toThrow());
 it('rejects incorrect types',()=>expect(()=>managementPlan('auth0_manage_update_users',{id:'auth0|1',confirm:true,fields:{blocked:'true'}})).toThrow());
@@ -91,4 +91,15 @@ describe('private audit persistence',()=>{
  it('fails closed without configured storage',async()=>{await expect(persistAudit(record,{})).rejects.toThrow();});
  it('rejects path injection in correlation ID',()=>expect(()=>auditRecord('auth0_manage_update_users','requested','../bad')).toThrow());
  it('rejects unknown phases',()=>expect(()=>auditRecord('auth0_manage_update_users','unknown',id)).toThrow());
+});
+
+describe('approved HomePilot Google enable',()=>{
+ const args={client_id:'QGuPI6TBmRjJsRlrP2S2kx52YoggJ8y4',connection_id:'con_BAFD8UiQGDY7ovqq',confirm:true};
+ const config={MCP_PROTECTED_RESOURCE_IDS:args.connection_id+',protected',AUTH0_M2M_CLIENT_ID:'m2m'};
+ it('permits only the approved additive binding',()=>expect(()=>protectGoogleEnable(args,config)).not.toThrow());
+ it('rejects another client',()=>expect(()=>protectGoogleEnable({...args,client_id:'other'},config)).toThrow());
+ it('rejects missing confirmation',()=>expect(()=>protectGoogleEnable({...args,confirm:false},config)).toThrow());
+ it('fails closed without inventory',()=>expect(()=>protectGoogleEnable(args,{})).toThrow());
+ it('rejects a protected target client',()=>expect(()=>protectGoogleEnable(args,{...config,MCP_PROTECTED_RESOURCE_IDS:config.MCP_PROTECTED_RESOURCE_IDS+','+args.client_id})).toThrow());
+ it('keeps generic connection changes blocked',()=>expect(()=>flowPlan('auth0_set_connection_application',{...args,enabled:false},config)).toThrow());
 });
