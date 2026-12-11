@@ -42,3 +42,6 @@ Continue implementation without routine acceptance; commit to main and verify au
 - RenderPilot Google owner Action de16c455-513e-469c-bc9a-c98323b1ab27 version 85384649-beb2-4c65-b5a6-b4f67b7cf0d4 verified deployed:true. Post-login binding and actual delegated Google consent remain unverified.
 - Auth0 Admin MCP commit 9613966 adds narrowly scoped reviewed Action binding, refuses unrelated bindings and preserves general post-login prohibition; 29c5daf adds five regression cases. Remote MCP regression workflow 47777411053 succeeded; upstream workflow 47777411051 was in progress. New tool not yet discovered in ChatGPT.
 - Vercel rejected new API deployment HTTP 402 api-deployments-free-per-day (100/day, retryAfter 86400). No billing changes or bypass. Next verify new deployment, authenticated discovery, binding and actual Google owner consent; do not declare authentication complete before then.
+
+## HomePilot Google binding — 2026-12-11
+- Source fix b81ea90: owner-approved additive Google binding for exact HomePilot client and connection; generic protection remains intact. Six regression cases added. CI, production deployment, live binding and HomePilot first-login readiness remain unverified.
